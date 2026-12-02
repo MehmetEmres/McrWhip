@@ -1,0 +1,2746 @@
+<!DOCTYPE html>
+<html>
+<head>
+<style>
+  * { margin: 0; padding: 0; cursor: none; }
+  html, body { overflow: hidden; background: transparent; width: 100%; height: 100%; }
+  canvas { display: block; }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<script>
+
+// ══════════════════════════════════════════════════════════════════════════════
+//  PHYSICS SETTINGS — TWEAK EVERYTHING HERE
+// ══════════════════════════════════════════════════════════════════════════════
+const P = {
+  // Rope structure
+  segments:       28,     // number of chain links
+  segmentLength:  25,     // base length of each link (px)
+  taper:          0.6,   // tip segment is this fraction of base length
+
+  // Physics
+  gravity:        1.2,   // normal gravity
+  dropGravity:    0.95,    // gravity when dropping/despawning
+  damping:        0.96,  // velocity retention per frame (1 = no loss)
+  constraintIters:20,     // higher = stiffer chain
+  maxStretchRatio: 1.2,  // hard cap for per-link stretch during fast whips
+
+  // Dynamic handle aim (target angle + restoring spring, not static lock)
+  baseTargetAngle: -1.12, // radians, default "up-right" resting direction
+  handleAimByMouseX: 0.4, // horizontal mouse movement influence on target angle
+  handleAimByMouseY: 0.2, // vertical mouse movement influence on target angle
+  handleAimClamp:    2.0,  // max radians target can deviate from base angle
+  handleSpring:      0.7,  // restoring force to target angle
+  handleAngularDamping: 0.078, // angular velocity damping
+  basePoseSegments: 2,    // how many early segments are strongly guided
+  basePoseStiffStart: 0.9, // stiffness near handle
+  basePoseStiffEnd:   0.8, // stiffness near end of guided region
+
+  // Elastic bend limits by chain position (handle stiff, tip floppy)
+  handleMaxBendDeg: 16,   // max angle between links near handle
+  tipMaxBendDeg:   130,   // max angle between links near tip
+  bendRigidityStart: 0.8, // correction strength near handle
+  bendRigidityEnd:   0.12, // correction strength near tip
+
+  // Screen-edge slap
+  wallBounce:      0.42,   // velocity retained after wall hit
+  wallFriction:    0.86,   // tangential damping on wall hit
+
+  // Crack detection
+  crackSpeed:     340,     // tip velocity threshold to trigger crack
+  crackCooldownMs:200,   // min ms between cracks
+  firstCrackGraceMs: 350, // no crack (macro) until this long after spawn
+
+  // Visuals
+  lineWidthHandle: 7,      // rope thickness near handle
+  lineWidthTip:    5,      // rope thickness near tip
+  outlineWidth:   3,      // white halo on each side of the stroke (approx px)
+  handleExtraWidth: 5,    // added core + outline thickness on first handleThickSegments links only
+  handleThickSegments: 2, // how many links from the handle get handleExtraWidth
+  bgAlpha:        0.011,  // barely-visible bg so window captures mouse events
+
+  // Initial arc shape
+  arcWidth:       260,    // how far right the arc extends from mouse
+  arcHeight:      185,    // how high the arc goes above mouse
+};
+
+// ══════════════════════════════════════════════════════════════════════════════
+
+const canvas = document.getElementById('c');
+const ctx = canvas.getContext('2d');
+let W, H;
+
+function resize() { W = canvas.width = window.innerWidth; H = canvas.height = window.innerHeight; }
+resize();
+window.addEventListener('resize', resize);
+
+let mouseX = 0, mouseY = 0;
+let prevMouseX = 0, prevMouseY = 0;
+let whip = null;
+let dropping = false;
+let lastCrackTime = 0;
+let whipSpawnTime = 0;
+let handleAngle = P.baseTargetAngle;
+let handleAngVel = 0;
+
+const WHIP_CRACK_SOUNDS = ['sounds/A.mp3', 'sounds/B.mp3', 'sounds/C.mp3', 'sounds/D.mp3', 'sounds/E.mp3'];
+let soundEnabled = true;
+let soundVolume = 1;
+let whipSkin = 'classic';
+let customSoundUrl = '';
+let configHighScore = 0;
+
+let whipGame = null;
+let nazarFx = null;
+let cornerTimer = null;
+const skinParticles = [];
+const skinBolts = [];
+
+function hasBackgroundVisuals() {
+  return Boolean(intro || raid || nazarFx || cornerTimer);
+}
+
+document.addEventListener('mousemove', e => { mouseX = e.clientX; mouseY = e.clientY; });
+document.addEventListener('contextmenu', e => {
+  e.preventDefault();
+  if (whipGame) stopWhipGame();
+});
+document.addEventListener('mousedown', e => {
+  if (whipGame) {
+    if (e.button === 2) {
+      e.preventDefault();
+      stopWhipGame();
+    } else if (e.button === 0 && whipGame.gameOver) {
+      startWhipGame();
+    }
+    return;
+  }
+  if (whip && !dropping) dropping = true;
+});
+
+// ── Whip creation ───────────────────────────────────────────────────────────
+function spawnWhip(mx, my) {
+  dropping = false;
+  lastCrackTime = 0;
+  whipSpawnTime = Date.now();
+  const pts = [];
+  for (let i = 0; i < P.segments; i++) {
+    const t = i / (P.segments - 1);
+    // Nice upward arc from handle (mouse) to tip
+    const x = mx + t * P.arcWidth;
+    const y = my - Math.sin(t * Math.PI * 0.75) * P.arcHeight;
+    pts.push({ x, y, px: x, py: y });
+  }
+  return pts;
+}
+
+function segLen(i) {
+  const t = i / (P.segments - 1);
+  return P.segmentLength * (1 - t * (1 - P.taper));
+}
+
+const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
+const lerp = (a, b, t) => a + (b - a) * t;
+
+/** Point on Catmull–Rom spline (extrapolated ends) for index i in `pts`. */
+function catmullPoint(pts, i) {
+  const n = pts.length;
+  if (n === 0) return { x: 0, y: 0 };
+  if (i < 0) {
+    if (n >= 2) {
+      return { x: 2 * pts[0].x - pts[1].x, y: 2 * pts[0].y - pts[1].y };
+    }
+    return { x: pts[0].x, y: pts[0].y };
+  }
+  if (i >= n) {
+    if (n >= 2) {
+      const a = pts[n - 2], b = pts[n - 1];
+      return { x: 2 * b.x - a.x, y: 2 * b.y - a.y };
+    }
+    return { x: pts[n - 1].x, y: pts[n - 1].y };
+  }
+  return pts[i];
+}
+
+/**
+ * Cubic Bézier from p1→p2 matching uniform Catmull–Rom through p0,p1,p2,p3.
+ * Control points: C1 = p1 + (p2-p0)/6, C2 = p2 - (p3-p1)/6.
+ */
+function whipSegmentBezier(pts, i) {
+  const p0 = catmullPoint(pts, i - 1);
+  const p1 = pts[i];
+  const p2 = pts[i + 1];
+  const p3 = catmullPoint(pts, i + 2);
+  return {
+    cp1x: p1.x + (p2.x - p0.x) / 6,
+    cp1y: p1.y + (p2.y - p0.y) / 6,
+    cp2x: p2.x - (p3.x - p1.x) / 6,
+    cp2y: p2.y - (p3.y - p1.y) / 6,
+    x2: p2.x,
+    y2: p2.y,
+  };
+}
+const wrapPi = a => {
+  while (a > Math.PI) a -= Math.PI * 2;
+  while (a < -Math.PI) a += Math.PI * 2;
+  return a;
+};
+
+function playCrackSound() {
+  if (!soundEnabled || soundVolume <= 0) return;
+  const src = customSoundUrl
+    || WHIP_CRACK_SOUNDS[Math.floor(Math.random() * WHIP_CRACK_SOUNDS.length)];
+  if (!src) return;
+  const a = new Audio(src);
+  a.volume = soundVolume;
+  a.play().catch(() => {});
+}
+
+function spawnSkinCrackBurst(tx, ty) {
+  const activeSkin = (whipGame && whipGame.overchargeUntil > performance.now()) ? 'lightning' : whipSkin;
+  if (activeSkin === 'classic') return;
+
+  if (activeSkin === 'lightning') {
+    // Sky-to-tip lightning bolt!
+    const pts = [{ x: tx + (Math.random() - 0.5) * 140, y: 0 }];
+    const steps = 9;
+    for (let i = 1; i < steps; i++) {
+      const t = i / steps;
+      pts.push({
+        x: lerp(pts[0].x, tx, t) + (Math.random() - 0.5) * 55,
+        y: ty * t,
+      });
+    }
+    pts.push({ x: tx, y: ty });
+    skinBolts.push({ pts, life: 1, color: '#80d8ff' });
+  }
+
+  const count = activeSkin === 'fire' ? 28 : 20;
+  for (let i = 0; i < count; i++) {
+    const ang = Math.random() * Math.PI * 2;
+    const sp = 2 + Math.random() * 8;
+    let color = '#ff9800';
+    if (activeSkin === 'fire') color = Math.random() < 0.5 ? '#ff5722' : '#ffd54f';
+    else if (activeSkin === 'lightning') color = Math.random() < 0.5 ? '#80d8ff' : '#ea80fc';
+    else if (activeSkin === 'ottoman') color = Math.random() < 0.65 ? '#ffd54f' : '#ff1744';
+    else if (activeSkin === 'neon') color = `hsl(${Math.floor(Math.random() * 360)}, 95%, 62%)`;
+    skinParticles.push({
+      x: tx, y: ty,
+      vx: Math.cos(ang) * sp,
+      vy: Math.sin(ang) * sp - (activeSkin === 'fire' ? 1.5 : 0),
+      r: 2.2 + Math.random() * 3.8,
+      color,
+      life: 1,
+    });
+  }
+}
+
+function updateHandleAim() {
+  if (dropping) return;
+  const mvx = mouseX - prevMouseX;
+  const mvy = mouseY - prevMouseY;
+  const delta = clamp(
+    mvx * P.handleAimByMouseX + mvy * P.handleAimByMouseY,
+    -P.handleAimClamp,
+    P.handleAimClamp
+  );
+  const target = P.baseTargetAngle + delta;
+  const err = wrapPi(target - handleAngle);
+  handleAngVel += err * P.handleSpring;
+  handleAngVel *= P.handleAngularDamping;
+  handleAngle = wrapPi(handleAngle + handleAngVel);
+}
+
+function applyBasePose() {
+  if (!whip || dropping) return;
+  const dx = Math.cos(handleAngle);
+  const dy = Math.sin(handleAngle);
+  const guided = Math.min(P.basePoseSegments, whip.length - 1);
+  for (let i = 1; i <= guided; i++) {
+    const t = (i - 1) / Math.max(guided - 1, 1);
+    const stiff = lerp(P.basePoseStiffStart, P.basePoseStiffEnd, t);
+    const prev = whip[i - 1];
+    const p = whip[i];
+    const targetLen = segLen(i - 1);
+    const tx = prev.x + dx * targetLen;
+    const ty = prev.y + dy * targetLen;
+    p.x = lerp(p.x, tx, stiff);
+    p.y = lerp(p.y, ty, stiff);
+  }
+}
+
+function applyBendLimits() {
+  if (!whip || whip.length < 3) return;
+  for (let i = 1; i < whip.length - 1; i++) {
+    const a = whip[i - 1];
+    const b = whip[i];
+    const c = whip[i + 1];
+
+    const v1x = a.x - b.x;
+    const v1y = a.y - b.y;
+    const v2x = c.x - b.x;
+    const v2y = c.y - b.y;
+    const l1 = Math.hypot(v1x, v1y) || 0.0001;
+    const l2 = Math.hypot(v2x, v2y) || 0.0001;
+    const n1x = v1x / l1, n1y = v1y / l1;
+    const n2x = v2x / l2, n2y = v2y / l2;
+
+    const dot = clamp(n1x * n2x + n1y * n2y, -1, 1);
+    const angle = Math.acos(dot);
+    const t = i / (whip.length - 2);
+    const maxBend = lerp(P.handleMaxBendDeg, P.tipMaxBendDeg, t) * Math.PI / 180;
+    const bend = Math.PI - angle; // bend away from a straight line
+    if (bend <= maxBend) continue;
+
+    // Clamp to max bend while preserving side/sign of the bend.
+    const cross = n1x * n2y - n1y * n2x;
+    const sign = cross >= 0 ? 1 : -1;
+    const targetAngle = Math.PI - maxBend;
+    const targetA = Math.atan2(n1y, n1x) + sign * targetAngle;
+    const tx = b.x + Math.cos(targetA) * l2;
+    const ty = b.y + Math.sin(targetA) * l2;
+    const rigidity = lerp(P.bendRigidityStart, P.bendRigidityEnd, t);
+
+    c.x = lerp(c.x, tx, rigidity);
+    c.y = lerp(c.y, ty, rigidity);
+  }
+}
+
+function capSegmentStretch() {
+  if (!whip || whip.length < 2) return;
+  for (let i = 0; i < whip.length - 1; i++) {
+    const a = whip[i];
+    const b = whip[i + 1];
+    const dx = b.x - a.x;
+    const dy = b.y - a.y;
+    const dist = Math.hypot(dx, dy) || 0.0001;
+    const maxLen = segLen(i) * P.maxStretchRatio;
+    if (dist <= maxLen) continue;
+    const k = maxLen / dist;
+    b.x = a.x + dx * k;
+    b.y = a.y + dy * k;
+  }
+}
+
+function applyWallCollisions() {
+  if (!whip || dropping) return; // disable collisions while dropping
+  const start = 1; // keep pinned handle untouched
+  for (let i = start; i < whip.length; i++) {
+    const p = whip[i];
+    let vx = p.x - p.px;
+    let vy = p.y - p.py;
+    let hit = false;
+
+    if (p.x < 0) {
+      p.x = 0;
+      if (vx < 0) vx = -vx * P.wallBounce;
+      vy *= P.wallFriction;
+      hit = true;
+    } else if (p.x > W) {
+      p.x = W;
+      if (vx > 0) vx = -vx * P.wallBounce;
+      vy *= P.wallFriction;
+      hit = true;
+    }
+
+    if (p.y < 0) {
+      p.y = 0;
+      if (vy < 0) vy = -vy * P.wallBounce;
+      vx *= P.wallFriction;
+      hit = true;
+    } else if (p.y > H) {
+      p.y = H;
+      if (vy > 0) vy = -vy * P.wallBounce;
+      vx *= P.wallFriction;
+      hit = true;
+    }
+
+    if (hit) {
+      p.px = p.x - vx;
+      p.py = p.y - vy;
+    }
+  }
+}
+
+// ── Physics step ────────────────────────────────────────────────────────────
+function update() {
+  if (!whip) return;
+
+  const g = dropping ? P.dropGravity : P.gravity;
+  updateHandleAim();
+
+  // Verlet integration
+  const start = dropping ? 0 : 1; // if dropping, handle is free too
+  for (let i = start; i < whip.length; i++) {
+    const p = whip[i];
+    const vx = (p.x - p.px) * P.damping;
+    const vy = (p.y - p.py) * P.damping;
+    p.px = p.x;
+    p.py = p.y;
+    p.x += vx;
+    p.y += vy + g;
+  }
+
+  // Pin handle to mouse
+  if (!dropping) {
+    whip[0].x = mouseX;
+    whip[0].y = mouseY;
+    whip[0].px = mouseX;
+    whip[0].py = mouseY;
+  }
+
+  // Prevent rubber-band stretching spikes before constraints.
+  capSegmentStretch();
+  applyWallCollisions();
+
+  // Keep early whip segments posed upward from handle.
+  applyBasePose();
+
+  // Distance constraints (multiple iterations for stiffness)
+  for (let iter = 0; iter < P.constraintIters; iter++) {
+    for (let i = 0; i < whip.length - 1; i++) {
+      const a = whip[i], b = whip[i + 1];
+      const dx = b.x - a.x, dy = b.y - a.y;
+      const dist = Math.sqrt(dx * dx + dy * dy) || 0.0001;
+      const target = segLen(i);
+      const diff = (dist - target) / dist * 0.5;
+      const ox = dx * diff, oy = dy * diff;
+      if (i === 0 && !dropping) {
+        // Handle is pinned – push only the next point
+        b.x -= ox * 2;
+        b.y -= oy * 2;
+      } else {
+        a.x += ox; a.y += oy;
+        b.x -= ox; b.y -= oy;
+      }
+    }
+    // Clamp bend angle per joint; near handle = stiffer, near tip = floppier.
+    applyBendLimits();
+    if (!dropping) applyBasePose();
+    capSegmentStretch();
+    applyWallCollisions();
+  }
+
+  // Tip velocity for crack detection
+  const tip = whip[whip.length - 1];
+  const tipVel = Math.hypot(tip.x - tip.px, tip.y - tip.py);
+
+  if (!dropping && tipVel > P.crackSpeed) {
+    const now = Date.now();
+    if (now - whipSpawnTime >= P.firstCrackGraceMs && now - lastCrackTime > P.crackCooldownMs) {
+      lastCrackTime = now;
+      playCrackSound();
+      spawnSkinCrackBurst(tip.x, tip.y);
+      // Oyun modundayken arkada hiçbir makro / işlem çalışmasın!
+      if (!whipGame) {
+        window.bridge.whipCrack();
+      }
+    }
+  }
+
+  // If dropping, check if everything fell off screen
+  if (dropping && whip.every(p => p.y > H + 60)) {
+    whip = null;
+    dropping = false;
+    if (hasBackgroundVisuals() || whipGame) {
+      window.bridge.whipEnded();
+    } else {
+      window.bridge.hideOverlay();
+    }
+  }
+  prevMouseX = mouseX;
+  prevMouseY = mouseY;
+}
+
+// ── Cinematic URL / Song Intro Animation ────────────────────────────────────
+let intro = null;
+let audioCtx = null;
+
+function playIntroSfx() {
+  if (!soundEnabled || soundVolume <= 0) return;
+  try {
+    if (!audioCtx) audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+    if (audioCtx.state === 'suspended') audioCtx.resume();
+    const now = audioCtx.currentTime;
+    const master = audioCtx.createGain();
+    master.gain.setValueAtTime(0.0001, now);
+    master.gain.exponentialRampToValueAtTime(0.22 * soundVolume, now + 0.08);
+    master.gain.exponentialRampToValueAtTime(0.0001, now + 1.45);
+    master.connect(audioCtx.destination);
+
+    // Warm sub drop
+    const sub = audioCtx.createOscillator();
+    const subGain = audioCtx.createGain();
+    sub.type = 'sine';
+    sub.frequency.setValueAtTime(130, now);
+    sub.frequency.exponentialRampToValueAtTime(44, now + 0.55);
+    subGain.gain.setValueAtTime(0.9, now);
+    subGain.gain.exponentialRampToValueAtTime(0.01, now + 0.65);
+    sub.connect(subGain).connect(master);
+    sub.start(now);
+    sub.stop(now + 0.7);
+
+    // Melancholic rock strum (Am9: A2, E3, A3, C4, E4, B4) — fits Duman vibe
+    const freqs = [110.0, 164.81, 220.0, 261.63, 329.63, 493.88];
+    freqs.forEach((f, idx) => {
+      const t0 = now + 0.06 + idx * 0.045;
+      const osc = audioCtx.createOscillator();
+      const flt = audioCtx.createBiquadFilter();
+      const g = audioCtx.createGain();
+      osc.type = idx < 2 ? 'sawtooth' : 'triangle';
+      osc.frequency.setValueAtTime(f, t0);
+      flt.type = 'lowpass';
+      flt.frequency.setValueAtTime(1900, t0);
+      flt.frequency.exponentialRampToValueAtTime(420, t0 + 1.2);
+      g.gain.setValueAtTime(0.0001, t0);
+      g.gain.linearRampToValueAtTime(0.26, t0 + 0.015);
+      g.gain.exponentialRampToValueAtTime(0.001, t0 + 1.25);
+      osc.connect(flt).connect(g).connect(master);
+      osc.start(t0);
+      osc.stop(t0 + 1.3);
+    });
+  } catch {}
+}
+
+function startUrlIntro({ url, label }) {
+  const embers = [];
+  for (let i = 0; i < 55; i++) {
+    const angle = Math.random() * Math.PI * 2;
+    const dist = 40 + Math.random() * 260;
+    embers.push({
+      x: (W / 2) + Math.cos(angle) * dist,
+      y: (H / 2) + Math.sin(angle) * dist * 0.7 + 40,
+      vx: (Math.random() - 0.5) * 1.6,
+      vy: -1.1 - Math.random() * 2.6,
+      r: 1.5 + Math.random() * 3.2,
+      hue: Math.random() < 0.6 ? 8 + Math.random() * 18 : 34 + Math.random() * 16,
+      phase: Math.random() * Math.PI * 2,
+      life: 0.4 + Math.random() * 0.6,
+    });
+  }
+  intro = {
+    url,
+    label: label || 'DUMAN — GURBET',
+    startMs: performance.now(),
+    durationMs: 2900,
+    launchAtMs: 1050,
+    launched: false,
+    embers,
+  };
+  playIntroSfx();
+}
+
+const easeOutBack = x => {
+  const c1 = 1.70158, c3 = c1 + 1;
+  return 1 + c3 * Math.pow(x - 1, 3) + c1 * Math.pow(x - 1, 2);
+};
+const easeOutCubic = x => 1 - Math.pow(1 - x, 3);
+const easeInCubic = x => x * x * x;
+
+function updateAndDrawIntro() {
+  if (!intro) return;
+  const elapsed = performance.now() - intro.startMs;
+  const p = clamp(elapsed / intro.durationMs, 0, 1);
+
+  if (!intro.launched && elapsed >= intro.launchAtMs) {
+    intro.launched = true;
+    window.bridge.openExternalUrl(intro.url);
+  }
+
+  if (p >= 1) {
+    intro = null;
+    if (!whip && !whipGame && !hasBackgroundVisuals()) window.bridge.hideOverlay();
+    return;
+  }
+
+  const cx = W / 2;
+  const cy = H * 0.45;
+  const enter = easeOutBack(clamp(elapsed / 480, 0, 1));
+  const exit = p > 0.76 ? 1 - easeInCubic((p - 0.76) / 0.24) : 1;
+  const masterAlpha = clamp(Math.min(elapsed / 220, exit), 0, 1);
+
+  ctx.save();
+
+  // 1. Cinematic dark vignette + crimson stage glow
+  const maxR = Math.hypot(W, H) * 0.65;
+  const vig = ctx.createRadialGradient(cx, cy, 40, cx, cy, maxR);
+  vig.addColorStop(0, `rgba(28, 8, 12, ${0.58 * masterAlpha})`);
+  vig.addColorStop(0.55, `rgba(12, 10, 16, ${0.72 * masterAlpha})`);
+  vig.addColorStop(1, `rgba(5, 5, 8, ${0.84 * masterAlpha})`);
+  ctx.fillStyle = vig;
+  ctx.fillRect(0, 0, W, H);
+
+  // Diagonal stage spotlights
+  ctx.save();
+  ctx.globalCompositeOperation = 'screen';
+  const sway = Math.sin(elapsed * 0.0032) * 0.08;
+  [-1, 1].forEach(dir => {
+    ctx.save();
+    ctx.translate(cx + dir * W * 0.28, -40);
+    ctx.rotate(dir * 0.42 + sway * dir);
+    const beam = ctx.createLinearGradient(0, 0, 0, H * 1.15);
+    beam.addColorStop(0, `rgba(227, 10, 23, ${0.32 * masterAlpha})`);
+    beam.addColorStop(0.5, `rgba(255, 130, 40, ${0.12 * masterAlpha})`);
+    beam.addColorStop(1, 'rgba(0,0,0,0)');
+    ctx.fillStyle = beam;
+    ctx.beginPath();
+    ctx.moveTo(-30, 0);
+    ctx.lineTo(30, 0);
+    ctx.lineTo(240, H * 1.15);
+    ctx.lineTo(-240, H * 1.15);
+    ctx.closePath();
+    ctx.fill();
+    ctx.restore();
+  });
+
+  // 2. Expanding sonic shockwaves
+  for (let wIdx = 0; wIdx < 2; wIdx++) {
+    const wp = clamp((elapsed - wIdx * 240) / 1200, 0, 1);
+    if (wp > 0 && wp < 1) {
+      const r = 60 + easeOutCubic(wp) * Math.min(W, H) * 0.42;
+      ctx.strokeStyle = wIdx === 0
+        ? `rgba(227, 10, 23, ${(1 - wp) * 0.65 * masterAlpha})`
+        : `rgba(255, 184, 77, ${(1 - wp) * 0.45 * masterAlpha})`;
+      ctx.lineWidth = 3 * (1 - wp) + 1;
+      ctx.beginPath();
+      ctx.arc(cx, cy, r, 0, Math.PI * 2);
+      ctx.stroke();
+    }
+  }
+
+  // 3. Floating glowing embers
+  for (const em of intro.embers) {
+    em.x += em.vx + Math.sin(elapsed * 0.006 + em.phase) * 0.45;
+    em.y += em.vy;
+    const flick = 0.55 + 0.45 * Math.sin(elapsed * 0.014 + em.phase);
+    ctx.fillStyle = `hsla(${em.hue}, 95%, 60%, ${flick * em.life * masterAlpha})`;
+    ctx.beginPath();
+    ctx.arc(em.x, em.y, em.r, 0, Math.PI * 2);
+    ctx.fill();
+  }
+  ctx.restore(); // end screen blend
+
+  // 4. Radial equalizer + Spinning Vinyl Record
+  const scale = enter * (p > 0.78 ? 1 + (p - 0.78) * 0.8 : 1);
+  const discR = 112;
+
+  ctx.save();
+  ctx.translate(cx, cy);
+  ctx.scale(scale, scale);
+  ctx.globalAlpha = masterAlpha;
+
+  // Radial equalizer bars around the record
+  const bars = 64;
+  for (let i = 0; i < bars; i++) {
+    const a = (i / bars) * Math.PI * 2;
+    const wave1 = Math.sin(elapsed * 0.013 + i * 0.45);
+    const wave2 = Math.cos(elapsed * 0.021 - i * 0.25);
+    const amp = 0.25 + 0.75 * Math.abs(wave1 * 0.65 + wave2 * 0.35);
+    const inner = discR + 12;
+    const outer = inner + 10 + amp * 44;
+    const hue = 355 + ((i / bars) * 42);
+    ctx.strokeStyle = `hsla(${hue % 360}, 92%, 56%, 0.88)`;
+    ctx.lineWidth = 3.2;
+    ctx.lineCap = 'round';
+    ctx.beginPath();
+    ctx.moveTo(Math.cos(a) * inner, Math.sin(a) * inner);
+    ctx.lineTo(Math.cos(a) * outer, Math.sin(a) * outer);
+    ctx.stroke();
+  }
+
+  // Outer crimson aura behind vinyl
+  const halo = ctx.createRadialGradient(0, 0, discR * 0.5, 0, 0, discR + 28);
+  halo.addColorStop(0, 'rgba(227,10,23,0.45)');
+  halo.addColorStop(1, 'rgba(227,10,23,0)');
+  ctx.fillStyle = halo;
+  ctx.beginPath();
+  ctx.arc(0, 0, discR + 28, 0, Math.PI * 2);
+  ctx.fill();
+
+  // Spinning vinyl body
+  const spin = elapsed * 0.0048;
+  ctx.save();
+  ctx.rotate(spin);
+
+  ctx.fillStyle = '#0d0e12';
+  ctx.beginPath();
+  ctx.arc(0, 0, discR, 0, Math.PI * 2);
+  ctx.fill();
+
+  // Specular sheen wedges on vinyl
+  for (let s = 0; s < 2; s++) {
+    const sa = s * Math.PI + 0.35;
+    const grad = ctx.createLinearGradient(-discR, -discR, discR, discR);
+    grad.addColorStop(0, 'rgba(255,255,255,0.0)');
+    grad.addColorStop(0.5, 'rgba(255,255,255,0.16)');
+    grad.addColorStop(1, 'rgba(255,255,255,0.0)');
+    ctx.fillStyle = grad;
+    ctx.beginPath();
+    ctx.moveTo(0, 0);
+    ctx.arc(0, 0, discR - 3, sa, sa + 0.52);
+    ctx.closePath();
+    ctx.fill();
+  }
+
+  // Vinyl grooves
+  for (let r = 46; r < discR - 5; r += 5) {
+    ctx.strokeStyle = r % 10 === 1 ? 'rgba(255,255,255,0.09)' : 'rgba(255,255,255,0.035)';
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.arc(0, 0, r, 0, Math.PI * 2);
+    ctx.stroke();
+  }
+
+  // Crimson center label (Fez red + gold trim)
+  const lblGrad = ctx.createRadialGradient(-8, -8, 4, 0, 0, 40);
+  lblGrad.addColorStop(0, '#ff2e3d');
+  lblGrad.addColorStop(1, '#9e0611');
+  ctx.fillStyle = lblGrad;
+  ctx.beginPath();
+  ctx.arc(0, 0, 40, 0, Math.PI * 2);
+  ctx.fill();
+
+  ctx.strokeStyle = '#f5c26b';
+  ctx.lineWidth = 2;
+  ctx.beginPath();
+  ctx.arc(0, 0, 34, 0, Math.PI * 2);
+  ctx.stroke();
+
+  // Label text curved hint
+  ctx.fillStyle = 'rgba(255,245,230,0.9)';
+  ctx.font = '700 8px "Segoe UI", sans-serif';
+  ctx.textAlign = 'center';
+  ctx.fillText('MCRWHIP', 0, -17);
+  ctx.fillText('33 RPM', 0, 23);
+
+  // Spindle hole
+  ctx.fillStyle = '#121318';
+  ctx.beginPath();
+  ctx.arc(0, 0, 6.5, 0, Math.PI * 2);
+  ctx.fill();
+
+  ctx.restore(); // end spin
+  ctx.restore(); // end disc transform
+
+  // 5. Title Banner below the vinyl
+  const cardY = cy + discR + 74;
+  const textSlide = (1 - easeOutCubic(clamp((elapsed - 110) / 460, 0, 1))) * 28;
+  ctx.save();
+  ctx.globalAlpha = masterAlpha * clamp((elapsed - 90) / 300, 0, 1);
+  ctx.translate(cx, cardY + textSlide);
+
+  ctx.font = '800 32px "Segoe UI", system-ui, sans-serif';
+  const titleText = intro.label.toUpperCase();
+  const measured = ctx.measureText(titleText).width;
+  const cardW = Math.max(380, measured + 90);
+  const cardH = 92;
+
+  // Frosted dark pill card
+  ctx.fillStyle = 'rgba(15, 16, 22, 0.86)';
+  ctx.strokeStyle = 'rgba(227, 10, 23, 0.65)';
+  ctx.lineWidth = 1.6;
+  ctx.beginPath();
+  ctx.roundRect(-cardW / 2, -cardH / 2, cardW, cardH, 18);
+  ctx.fill();
+  ctx.stroke();
+
+  // Subtitle
+  ctx.fillStyle = '#ff8a65';
+  ctx.font = '600 11.5px "Segoe UI", system-ui, sans-serif';
+  ctx.textAlign = 'center';
+  ctx.fillText(intro.launched ? '▶  YOUTUBE AÇILIYOR...' : '♫  SAHNE HAZIRLANIYOR', 0, -17);
+
+  // Main song title with warm glow
+  ctx.save();
+  ctx.shadowColor = 'rgba(227, 10, 23, 0.85)';
+  ctx.shadowBlur = 18;
+  ctx.fillStyle = '#ffffff';
+  ctx.font = '800 30px "Segoe UI", system-ui, sans-serif';
+  ctx.fillText(titleText, 0, 18);
+  ctx.restore();
+
+  // Animated progress bar at bottom of card
+  const barW = cardW - 56;
+  const barY = cardH / 2 - 12;
+  ctx.fillStyle = 'rgba(255,255,255,0.12)';
+  ctx.beginPath();
+  ctx.roundRect(-barW / 2, barY, barW, 3.5, 2);
+  ctx.fill();
+
+  const progGrad = ctx.createLinearGradient(-barW / 2, 0, barW / 2, 0);
+  progGrad.addColorStop(0, '#e30a17');
+  progGrad.addColorStop(1, '#ffb74d');
+  ctx.fillStyle = progGrad;
+  ctx.beginPath();
+  ctx.roundRect(-barW / 2, barY, barW * easeOutCubic(p), 3.5, 2);
+  ctx.fill();
+
+  ctx.restore();
+  ctx.restore();
+}
+
+// ── Janissary Raid (Yeniçeri Baskını) ───────────────────────────────────────
+let raid = null;
+
+function playMehterRaidAudio() {
+  if (!soundEnabled || soundVolume <= 0) return;
+  try {
+    if (!audioCtx) audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+    if (audioCtx.state === 'suspended') audioCtx.resume();
+    const now = audioCtx.currentTime;
+    const master = audioCtx.createGain();
+    master.gain.setValueAtTime(0.28 * soundVolume, now);
+    master.gain.setValueAtTime(0.28 * soundVolume, now + 5.4);
+    master.gain.exponentialRampToValueAtTime(0.0001, now + 6.5);
+    master.connect(audioCtx.destination);
+
+    // Kös (deep Ottoman war drum)
+    const hitKos = (t, accent = 1) => {
+      const osc = audioCtx.createOscillator();
+      const g = audioCtx.createGain();
+      osc.type = 'sine';
+      osc.frequency.setValueAtTime(115 * accent, t);
+      osc.frequency.exponentialRampToValueAtTime(36, t + 0.32);
+      g.gain.setValueAtTime(0.95 * accent, t);
+      g.gain.exponentialRampToValueAtTime(0.001, t + 0.36);
+      osc.connect(g).connect(master);
+      osc.start(t);
+      osc.stop(t + 0.38);
+    };
+
+    // Zil & Çevgan (metallic clash)
+    const noiseBuf = audioCtx.createBuffer(1, audioCtx.sampleRate * 0.25, audioCtx.sampleRate);
+    const chData = noiseBuf.getChannelData(0);
+    for (let i = 0; i < chData.length; i++) chData[i] = Math.random() * 2 - 1;
+
+    const hitZil = (t, dur = 0.18, vol = 0.35) => {
+      const src = audioCtx.createBufferSource();
+      src.buffer = noiseBuf;
+      const hp = audioCtx.createBiquadFilter();
+      hp.type = 'highpass';
+      hp.frequency.value = 4200;
+      const g = audioCtx.createGain();
+      g.gain.setValueAtTime(vol, t);
+      g.gain.exponentialRampToValueAtTime(0.001, t + dur);
+      src.connect(hp).connect(g).connect(master);
+      src.start(t);
+      src.stop(t + dur + 0.02);
+    };
+
+    // Zurna (double-reed nasal horn with slight vibrato)
+    const playZurnaNote = (t, freq, dur) => {
+      const osc = audioCtx.createOscillator();
+      const vib = audioCtx.createOscillator();
+      const vibGain = audioCtx.createGain();
+      const nasal = audioCtx.createBiquadFilter();
+      const g = audioCtx.createGain();
+
+      osc.type = 'sawtooth';
+      osc.frequency.setValueAtTime(freq, t);
+      vib.frequency.value = 6.5;
+      vibGain.gain.value = freq * 0.012;
+      vib.connect(vibGain).connect(osc.frequency);
+
+      nasal.type = 'bandpass';
+      nasal.frequency.value = 1350;
+      nasal.Q.value = 2.4;
+
+      g.gain.setValueAtTime(0.001, t);
+      g.gain.linearRampToValueAtTime(0.42, t + 0.03);
+      g.gain.setValueAtTime(0.38, t + Math.max(0.04, dur - 0.05));
+      g.gain.exponentialRampToValueAtTime(0.001, t + dur);
+
+      osc.connect(nasal).connect(g).connect(master);
+      osc.start(t);
+      vib.start(t);
+      osc.stop(t + dur + 0.02);
+      vib.stop(t + dur + 0.02);
+    };
+
+    // Mehter beat pattern: DÜM - (pause) - DÜM - TEK - DÜM - TEK
+    const beat = 0.34;
+    for (let bar = 0; bar < 4; bar++) {
+      const b0 = now + 0.05 + bar * (beat * 4);
+      hitKos(b0, 1.1);
+      hitZil(b0, 0.22, 0.42);
+      hitKos(b0 + beat * 1.0, 0.9);
+      hitZil(b0 + beat * 1.5, 0.10, 0.22);
+      hitKos(b0 + beat * 2.0, 1.05);
+      hitZil(b0 + beat * 2.0, 0.18, 0.35);
+      hitKos(b0 + beat * 3.0, 0.85);
+      hitZil(b0 + beat * 3.5, 0.12, 0.25);
+    }
+
+    // Heroic Ceddin Deden / Hücum inspired Zurna motif (A minor / Hüseyni)
+    // A4=440, B4=493.88, C5=523.25, D5=587.33, E5=659.25, F5=698.46
+    const melody = [
+      [0.00, 440.00, 0.62], // A4 (Ced-)
+      [0.68, 523.25, 0.30], // C5 (-din)
+      [1.02, 493.88, 0.30], // B4 (de-)
+      [1.36, 440.00, 0.62], // A4 (-den)
+      [2.04, 659.25, 0.62], // E5 (nes-)
+      [2.72, 698.46, 0.30], // F5 (-lin)
+      [3.06, 659.25, 0.30], // E5 (ba-)
+      [3.40, 587.33, 0.62], // D5 (-ban)
+      [4.08, 659.25, 0.32], // E5 (Hü-)
+      [4.42, 587.33, 0.32], // D5 (-cum)
+      [4.76, 523.25, 0.32], // C5
+      [5.10, 493.88, 0.32], // B4
+      [5.44, 440.00, 0.85], // A4!
+    ];
+    for (const [offset, f, d] of melody) {
+      playZurnaNote(now + 0.05 + offset, f, d);
+    }
+  } catch {}
+}
+
+function startJanissaryRaid(payload = {}) {
+  const soldiers = [];
+  const total = 24;
+  for (let i = 0; i < total; i++) {
+    const dir = i % 2 === 0 ? 1 : -1; // 1 = left->right, -1 = right->left
+    const row = i % 3; // 0 = back, 1 = mid, 2 = front (near taskbar)
+    const scale = [0.76, 0.94, 1.15][row];
+    const baseY = H - 48 - (2 - row) * 42 + (Math.random() * 10 - 5);
+    const role = i % 6 === 0 ? 'aga' : (i % 5 === 1 ? 'mehter' : 'warrior');
+    const stagger = Math.floor(i / 2) * 105 + Math.random() * 50;
+    const startX = dir === 1 ? -90 - stagger : W + 90 + stagger;
+    const endDist = W + 260 + stagger * 1.15;
+    soldiers.push({
+      dir,
+      row,
+      role,
+      scale: role === 'aga' ? scale * 1.12 : scale,
+      x: startX,
+      startX,
+      endDist,
+      baseY,
+      speed: (W + 950) / 6200 * (0.9 + (row * 0.09) + Math.random() * 0.14),
+      phase: Math.random() * Math.PI * 2,
+      coatColor: role === 'aga' ? '#b80614' : (i % 4 === 0 ? '#182b49' : '#c90a19'),
+    });
+  }
+  // Sort back-to-front so front row renders on top
+  soldiers.sort((a, b) => a.baseY - b.baseY);
+
+  const sparks = [];
+  const dust = [];
+  raid = {
+    label: (payload && payload.label) || 'YENİÇERİLER MASAÜSTÜNÜ BASTI!',
+    startMs: performance.now(),
+    durationMs: 6600,
+    soldiers,
+    sparks,
+    dust,
+    lastBeatIdx: -1,
+  };
+  playMehterRaidAudio();
+}
+
+function drawJanissaryUnit(s, elapsed) {
+  const stepCycle = elapsed * 0.015 + s.phase;
+  const bob = Math.abs(Math.sin(stepCycle)) * 11 * s.scale;
+  const legSwing = Math.sin(stepCycle) * 0.55;
+  const swordSwing = Math.sin(elapsed * 0.018 + s.phase) * 0.55 - 0.35;
+
+  ctx.save();
+  ctx.translate(s.x, s.baseY - bob);
+  ctx.scale(s.dir * s.scale, s.scale);
+
+  // Ground shadow
+  ctx.fillStyle = 'rgba(0,0,0,0.32)';
+  ctx.beginPath();
+  ctx.ellipse(0, bob + 2, 22, 6, 0, 0, Math.PI * 2);
+  ctx.fill();
+
+  // Boots & Şalvar legs
+  [-1, 1].forEach(leg => {
+    ctx.save();
+    ctx.translate(leg * 6, -24);
+    ctx.rotate(leg * legSwing);
+    // Blue baggy şalvar
+    ctx.fillStyle = '#162844';
+    ctx.beginPath();
+    ctx.ellipse(0, 9, 7, 11, 0, 0, Math.PI * 2);
+    ctx.fill();
+    // Red/yellow Ottoman Yemeni boot
+    ctx.fillStyle = s.role === 'aga' ? '#d4a017' : '#8e1118';
+    ctx.beginPath();
+    ctx.roundRect(-5, 16, 14, 8, 3);
+    ctx.fill();
+    ctx.restore();
+  });
+
+  // Back arm (holding shield or standard pole or drumstick)
+  if (s.role === 'aga') {
+    // Tall Ottoman Sancak (Crescent crimson war banner)
+    const wave = Math.sin(elapsed * 0.012 + s.phase) * 8;
+    ctx.strokeStyle = '#d4af37';
+    ctx.lineWidth = 3.5;
+    ctx.beginPath();
+    ctx.moveTo(-10, -20);
+    ctx.lineTo(-10, -148);
+    ctx.stroke();
+
+    // Gold crescent finial on top of pole
+    ctx.fillStyle = '#ffd54f';
+    ctx.beginPath();
+    ctx.arc(-10, -154, 6, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Waving crimson banner
+    ctx.fillStyle = '#d10a17';
+    ctx.strokeStyle = '#f5c26b';
+    ctx.lineWidth = 1.6;
+    ctx.beginPath();
+    ctx.moveTo(-10, -144);
+    ctx.quadraticCurveTo(-42, -138 + wave, -76, -142 - wave * 0.6);
+    ctx.lineTo(-66, -116 - wave * 0.3);
+    ctx.quadraticCurveTo(-42, -92 + wave, -10, -96);
+    ctx.closePath();
+    ctx.fill();
+    ctx.stroke();
+
+    // Gold crescent on banner
+    ctx.fillStyle = '#ffd54f';
+    ctx.beginPath();
+    ctx.arc(-36, -120 + wave * 0.3, 9, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = '#d10a17';
+    ctx.beginPath();
+    ctx.arc(-33, -120 + wave * 0.3, 7.2, 0, Math.PI * 2);
+    ctx.fill();
+  } else if (s.role === 'mehter') {
+    // Big crimson Kös / Davul drum strapped in front
+    ctx.fillStyle = '#7c1218';
+    ctx.strokeStyle = '#d4af37';
+    ctx.lineWidth = 2.2;
+    ctx.beginPath();
+    ctx.roundRect(4, -48, 24, 24, 5);
+    ctx.fill();
+    ctx.stroke();
+    // Zigzag gold ropes on drum
+    ctx.beginPath();
+    ctx.moveTo(6, -46); ctx.lineTo(14, -26); ctx.lineTo(22, -46); ctx.lineTo(27, -26);
+    ctx.stroke();
+  } else {
+    // Round Ottoman Kalkan shield on shoulder/side
+    ctx.fillStyle = '#2c221e';
+    ctx.strokeStyle = '#d4af37';
+    ctx.lineWidth = 2.2;
+    ctx.beginPath();
+    ctx.arc(-14, -42, 14, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+    ctx.fillStyle = '#ffd54f';
+    ctx.beginPath();
+    ctx.arc(-14, -42, 4, 0, Math.PI * 2);
+    ctx.fill();
+  }
+
+  // Torso (Kaftan / Cepken)
+  ctx.fillStyle = s.coatColor;
+  ctx.strokeStyle = '#111';
+  ctx.lineWidth = 1.8;
+  ctx.beginPath();
+  ctx.roundRect(-14, -62, 28, 40, 7);
+  ctx.fill();
+  ctx.stroke();
+
+  // Gold chest braiding (çapraz sırma) & yellow sash (kuşak)
+  ctx.strokeStyle = '#f5c26b';
+  ctx.lineWidth = 2;
+  ctx.beginPath();
+  ctx.moveTo(-9, -58); ctx.lineTo(9, -38);
+  ctx.moveTo(9, -58); ctx.lineTo(-9, -38);
+  ctx.stroke();
+
+  ctx.fillStyle = '#f0b429';
+  ctx.fillRect(-14, -34, 28, 7);
+
+  // Head
+  ctx.fillStyle = '#f1c29b';
+  ctx.strokeStyle = '#111';
+  ctx.lineWidth = 1.6;
+  ctx.beginPath();
+  ctx.arc(0, -73, 11.5, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.stroke();
+
+  // Fierce eyes & iconic Pala Bıyık (handlebar mustache!)
+  ctx.fillStyle = '#1a1110';
+  ctx.beginPath();
+  ctx.arc(5, -75, 1.8, 0, Math.PI * 2);
+  ctx.fill();
+
+  ctx.strokeStyle = '#1a1110';
+  ctx.lineWidth = 3.2;
+  ctx.lineCap = 'round';
+  ctx.beginPath();
+  ctx.moveTo(4, -69);
+  ctx.quadraticCurveTo(12, -68, 16, -74);
+  ctx.moveTo(4, -69);
+  ctx.quadraticCurveTo(-3, -68, -6, -73);
+  ctx.stroke();
+
+  // Iconic Janissary BÖRK (tall white felt hat with gold band + flowing white yatırtma sleeve!)
+  const flapWave = Math.sin(elapsed * 0.02 + s.phase) * 4;
+  // Flowing back sleeve (yatırtma)
+  ctx.fillStyle = '#f4f1ea';
+  ctx.strokeStyle = '#1a1a1a';
+  ctx.lineWidth = 1.6;
+  ctx.beginPath();
+  ctx.moveTo(-11, -84);
+  ctx.quadraticCurveTo(-24, -76 + flapWave, -26, -56 + flapWave);
+  ctx.lineTo(-14, -58 + flapWave * 0.5);
+  ctx.quadraticCurveTo(-12, -74, -4, -84);
+  ctx.closePath();
+  ctx.fill();
+  ctx.stroke();
+
+  // Front upright Börk crown
+  ctx.fillStyle = '#fbf9f5';
+  ctx.beginPath();
+  ctx.roundRect(-11, -106, 22, 24, 4);
+  ctx.fill();
+  ctx.stroke();
+
+  // Gold embroidered headband (üsküf) + spoon/plume holder (kaşıklık)
+  ctx.fillStyle = '#d4af37';
+  ctx.fillRect(-11.5, -88, 23, 6);
+  ctx.fillRect(2, -104, 4, 16);
+
+  if (s.role === 'aga') {
+    // Tall white/red sorguç plume on Aga's Börk
+    ctx.strokeStyle = '#fff';
+    ctx.lineWidth = 3;
+    ctx.beginPath();
+    ctx.moveTo(4, -104);
+    ctx.quadraticCurveTo(14, -124, 6, -132);
+    ctx.stroke();
+  }
+
+  // Front weapon arm: Curved Ottoman YATAĞAN sword or Drum tokmak!
+  ctx.save();
+  ctx.translate(8, -52);
+  ctx.rotate(swordSwing);
+
+  // Sleeve
+  ctx.fillStyle = s.coatColor;
+  ctx.strokeStyle = '#111';
+  ctx.lineWidth = 1.5;
+  ctx.beginPath();
+  ctx.roundRect(-4, -4, 16, 8, 4);
+  ctx.fill();
+  ctx.stroke();
+
+  if (s.role === 'mehter') {
+    // Curved drum beater (çevgan/tokmak)
+    ctx.strokeStyle = '#5d3a1a';
+    ctx.lineWidth = 3.2;
+    ctx.beginPath();
+    ctx.moveTo(11, 0);
+    ctx.quadraticCurveTo(22, 4, 24, 14);
+    ctx.stroke();
+    ctx.fillStyle = '#d4af37';
+    ctx.beginPath();
+    ctx.arc(24, 14, 4, 0, Math.PI * 2);
+    ctx.fill();
+  } else {
+    // Gold hilt (kulaklı kabza) + gleaming recurved Yatağan blade!
+    ctx.fillStyle = '#d4af37';
+    ctx.fillRect(10, -3, 7, 6);
+
+    ctx.strokeStyle = '#eef4fa';
+    ctx.lineWidth = 4;
+    ctx.beginPath();
+    ctx.moveTo(16, 0);
+    ctx.bezierCurveTo(28, -8, 38, -22, 48, -34);
+    ctx.stroke();
+
+    ctx.strokeStyle = '#90a4ae';
+    ctx.lineWidth = 1.3;
+    ctx.beginPath();
+    ctx.moveTo(16, 2);
+    ctx.bezierCurveTo(28, -6, 38, -20, 48, -34);
+    ctx.stroke();
+  }
+
+  ctx.restore();
+  ctx.restore();
+}
+
+function updateAndDrawRaid() {
+  if (!raid) return;
+  const nowMs = performance.now();
+  const elapsed = nowMs - raid.startMs;
+  const p = clamp(elapsed / raid.durationMs, 0, 1);
+
+  if (p >= 1) {
+    raid = null;
+    if (!whip && !whipGame && !hasBackgroundVisuals()) window.bridge.hideOverlay();
+    return;
+  }
+
+  const fade = Math.min(clamp(elapsed / 260, 0, 1), p > 0.86 ? (1 - p) / 0.14 : 1);
+
+  // Beat pulse synced with Mehter drum (340ms beat)
+  const beatIdx = Math.floor(elapsed / 340);
+  const beatFrac = (elapsed % 340) / 340;
+  const shakeY = beatIdx % 2 === 0 ? Math.exp(-beatFrac * 7) * 5 * fade : 0;
+
+  // Spawn clash sparks & dust footsteps
+  if (beatIdx !== raid.lastBeatIdx) {
+    raid.lastBeatIdx = beatIdx;
+    for (let k = 0; k < 14; k++) {
+      raid.sparks.push({
+        x: W * (0.2 + Math.random() * 0.6),
+        y: H - 70 - Math.random() * 90,
+        vx: (Math.random() - 0.5) * 6,
+        vy: -2 - Math.random() * 5,
+        life: 1,
+      });
+    }
+  }
+
+  ctx.save();
+  ctx.translate(0, shakeY);
+
+  // Warm battlefield crimson glow along bottom of desktop
+  const botGlow = ctx.createLinearGradient(0, H - 260, 0, H);
+  botGlow.addColorStop(0, 'rgba(180, 10, 20, 0)');
+  botGlow.addColorStop(0.6, `rgba(180, 10, 20, ${0.18 * fade})`);
+  botGlow.addColorStop(1, `rgba(40, 5, 8, ${0.52 * fade})`);
+  ctx.fillStyle = botGlow;
+  ctx.fillRect(0, H - 260, W, 260);
+
+  // Update & draw marching Janissary army
+  ctx.globalAlpha = fade;
+  for (const s of raid.soldiers) {
+    // Classic charging march across desktop
+    s.x = s.startX + s.dir * (elapsed * s.speed);
+    if (Math.random() < 0.22 && s.x > -40 && s.x < W + 40) {
+      raid.dust.push({
+        x: s.x - s.dir * 12,
+        y: s.baseY + 2,
+        r: 4 + Math.random() * 7,
+        vx: -s.dir * (0.6 + Math.random()),
+        vy: -0.4 - Math.random() * 0.8,
+        life: 0.7,
+      });
+    }
+    if (s.x > -140 && s.x < W + 140) {
+      drawJanissaryUnit(s, elapsed);
+    }
+  }
+
+  // Draw dust clouds
+  for (let i = raid.dust.length - 1; i >= 0; i--) {
+    const d = raid.dust[i];
+    d.x += d.vx; d.y += d.vy; d.r += 0.25; d.life -= 0.025;
+    if (d.life <= 0) { raid.dust.splice(i, 1); continue; }
+    ctx.fillStyle = `rgba(215, 198, 175, ${d.life * 0.35 * fade})`;
+    ctx.beginPath();
+    ctx.arc(d.x, d.y, d.r, 0, Math.PI * 2);
+    ctx.fill();
+  }
+
+  // Draw sword/torch sparks
+  for (let i = raid.sparks.length - 1; i >= 0; i--) {
+    const sp = raid.sparks[i];
+    sp.x += sp.vx; sp.y += sp.vy; sp.vy += 0.22; sp.life -= 0.04;
+    if (sp.life <= 0) { raid.sparks.splice(i, 1); continue; }
+    ctx.fillStyle = `rgba(255, 215, 90, ${sp.life * fade})`;
+    ctx.beginPath();
+    ctx.arc(sp.x, sp.y, 2.4, 0, Math.PI * 2);
+    ctx.fill();
+  }
+
+  // Royal Ottoman War Banner Header at top of screen
+  const bannerDrop = easeOutBack(clamp(elapsed / 420, 0, 1));
+  ctx.save();
+  ctx.translate(W / 2, 72 * bannerDrop);
+  ctx.globalAlpha = fade;
+
+  ctx.font = '800 28px "Segoe UI", system-ui, sans-serif';
+  const txt = `⚔️  ${raid.label.toUpperCase()}  ⚔️`;
+  const bw = Math.max(500, ctx.measureText(txt).width + 84);
+  const bh = 68;
+
+  const bGrad = ctx.createLinearGradient(-bw / 2, 0, bw / 2, 0);
+  bGrad.addColorStop(0, '#6e040c');
+  bGrad.addColorStop(0.5, '#b80a17');
+  bGrad.addColorStop(1, '#6e040c');
+  ctx.fillStyle = bGrad;
+  ctx.strokeStyle = '#f5c26b';
+  ctx.lineWidth = 2.6;
+  ctx.beginPath();
+  ctx.roundRect(-bw / 2, -bh / 2, bw, bh, 14);
+  ctx.fill();
+  ctx.stroke();
+
+  // Inner gold trim border
+  ctx.strokeStyle = 'rgba(245, 194, 107, 0.45)';
+  ctx.lineWidth = 1;
+  ctx.beginPath();
+  ctx.roundRect(-bw / 2 + 6, -bh / 2 + 6, bw - 12, bh - 12, 10);
+  ctx.stroke();
+
+  ctx.fillStyle = '#ffe082';
+  ctx.font = '700 11px "Segoe UI", system-ui, sans-serif';
+  ctx.textAlign = 'center';
+  ctx.fillText('MEHTERAN  •  HÜCUM MARŞI', 0, -13);
+
+  ctx.shadowColor = 'rgba(0,0,0,0.65)';
+  ctx.shadowBlur = 8;
+  ctx.fillStyle = '#ffffff';
+  ctx.font = '800 24px "Segoe UI", system-ui, sans-serif';
+  ctx.fillText(txt, 0, 16);
+
+  ctx.restore();
+  ctx.restore();
+}
+
+// ── Nazar Boncuğu Kalkanı (Evil Eye Shatter Effect) ─────────────────────────
+function playNazarShatterSfx() {
+  if (!soundEnabled || soundVolume <= 0) return;
+  try {
+    if (!audioCtx) audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+    if (audioCtx.state === 'suspended') audioCtx.resume();
+    const now = audioCtx.currentTime;
+
+    // Mystical crystal swell before shatter (0 -> 0.55s)
+    [523.25, 659.25, 783.99, 1046.5].forEach((f, i) => {
+      const o = audioCtx.createOscillator();
+      const g = audioCtx.createGain();
+      o.type = 'sine';
+      o.frequency.setValueAtTime(f, now);
+      g.gain.setValueAtTime(0.001, now);
+      g.gain.exponentialRampToValueAtTime(0.11 * soundVolume, now + 0.35);
+      g.gain.exponentialRampToValueAtTime(0.001, now + 0.65);
+      o.connect(g).connect(audioCtx.destination);
+      o.start(now + i * 0.04);
+      o.stop(now + 0.7);
+    });
+
+    // Glass shatter burst at t = 0.58s
+    const tShatter = now + 0.58;
+    const nBuf = audioCtx.createBuffer(1, audioCtx.sampleRate * 0.35, audioCtx.sampleRate);
+    const ch = nBuf.getChannelData(0);
+    for (let i = 0; i < ch.length; i++) ch[i] = Math.random() * 2 - 1;
+    const nSrc = audioCtx.createBufferSource();
+    nSrc.buffer = nBuf;
+    const bp = audioCtx.createBiquadFilter();
+    bp.type = 'bandpass';
+    bp.frequency.value = 3800;
+    const ng = audioCtx.createGain();
+    ng.gain.setValueAtTime(0.45 * soundVolume, tShatter);
+    ng.gain.exponentialRampToValueAtTime(0.001, tShatter + 0.32);
+    nSrc.connect(bp).connect(ng).connect(audioCtx.destination);
+    nSrc.start(tShatter);
+
+    // Sparkling glass chime shards
+    for (let k = 0; k < 10; k++) {
+      const o = audioCtx.createOscillator();
+      const g = audioCtx.createGain();
+      o.type = 'triangle';
+      o.frequency.value = 1400 + Math.random() * 2800;
+      const tk = tShatter + k * 0.035;
+      g.gain.setValueAtTime(0.12 * soundVolume, tk);
+      g.gain.exponentialRampToValueAtTime(0.001, tk + 0.22);
+      o.connect(g).connect(audioCtx.destination);
+      o.start(tk);
+      o.stop(tk + 0.24);
+    }
+  } catch {}
+}
+
+function startNazarShield(payload = {}) {
+  const shards = [];
+  const colors = ['#0d47a1', '#1565c0', '#ffffff', '#4fc3f7', '#ffd54f', '#0a192f'];
+  for (let i = 0; i < 48; i++) {
+    const a = (i / 48) * Math.PI * 2 + (Math.random() - 0.5) * 0.15;
+    const dist = Math.random() * 115;
+    const sp = 4 + Math.random() * 13;
+    shards.push({
+      ox: Math.cos(a) * dist,
+      oy: Math.sin(a) * dist,
+      x: 0, y: 0,
+      vx: Math.cos(a) * sp,
+      vy: Math.sin(a) * sp - 3,
+      rot: Math.random() * Math.PI * 2,
+      angVel: (Math.random() - 0.5) * 0.28,
+      size: 10 + Math.random() * 20,
+      color: colors[i % colors.length],
+    });
+  }
+  nazarFx = {
+    label: (payload && payload.label) || 'NAZAR DEĞDİ — KALKAN KIRILDI!',
+    startMs: performance.now(),
+    shatterMs: 580,
+    durationMs: 2450,
+    shattered: false,
+    shards,
+  };
+  playNazarShatterSfx();
+}
+
+function updateAndDrawNazar() {
+  if (!nazarFx) return;
+  const elapsed = performance.now() - nazarFx.startMs;
+  if (elapsed >= nazarFx.durationMs) {
+    nazarFx = null;
+    if (!whip && !whipGame && !hasBackgroundVisuals()) window.bridge.hideOverlay();
+    return;
+  }
+
+  const cx = W / 2, cy = H * 0.45;
+  const p = elapsed / nazarFx.durationMs;
+  const fade = p > 0.78 ? (1 - p) / 0.22 : 1;
+
+  ctx.save();
+  ctx.translate(cx, cy);
+  ctx.globalAlpha = clamp(fade, 0, 1);
+
+  if (elapsed < nazarFx.shatterMs) {
+    const grow = easeOutBack(clamp(elapsed / 320, 0, 1));
+    const tremor = elapsed > 340 ? (Math.random() - 0.5) * 10 : 0;
+    ctx.save();
+    ctx.translate(tremor, tremor * 0.6);
+    ctx.scale(grow, grow);
+
+    // Blue protective aura
+    const aura = ctx.createRadialGradient(0, 0, 40, 0, 0, 190);
+    aura.addColorStop(0, 'rgba(41, 182, 246, 0.55)');
+    aura.addColorStop(1, 'rgba(13, 71, 161, 0)');
+    ctx.fillStyle = aura;
+    ctx.beginPath(); ctx.arc(0, 0, 190, 0, Math.PI * 2); ctx.fill();
+
+    // Concentric Evil Eye bead rings: Cobalt -> White -> Sky Blue -> Black pupil + glint
+    const rings = [
+      [120, '#0d47a1'],
+      [84, '#ffffff'],
+      [54, '#29b6f6'],
+      [25, '#0b132b'],
+    ];
+    for (const [r, col] of rings) {
+      ctx.fillStyle = col;
+      ctx.beginPath(); ctx.arc(0, 0, r, 0, Math.PI * 2); ctx.fill();
+    }
+    ctx.strokeStyle = '#ffd54f';
+    ctx.lineWidth = 4;
+    ctx.beginPath(); ctx.arc(0, 0, 120, 0, Math.PI * 2); ctx.stroke();
+
+    // Glass specular highlight
+    ctx.fillStyle = 'rgba(255,255,255,0.75)';
+    ctx.beginPath(); ctx.arc(-34, -36, 16, 0, Math.PI * 2); ctx.fill();
+
+    // Spreading cracks right before shatter
+    if (elapsed > 300) {
+      const cp = (elapsed - 300) / (nazarFx.shatterMs - 300);
+      ctx.strokeStyle = '#ffffff';
+      ctx.lineWidth = 3;
+      for (let i = 0; i < 7; i++) {
+        const a = (i / 7) * Math.PI * 2 + 0.3;
+        ctx.beginPath();
+        ctx.moveTo(0, 0);
+        ctx.lineTo(Math.cos(a) * 55 * cp, Math.sin(a) * 55 * cp);
+        ctx.lineTo(Math.cos(a + 0.16) * 118 * cp, Math.sin(a + 0.16) * 118 * cp);
+        ctx.stroke();
+      }
+    }
+    ctx.restore();
+  } else {
+    if (!nazarFx.shattered) {
+      nazarFx.shattered = true;
+      for (const sh of nazarFx.shards) { sh.x = sh.ox; sh.y = sh.oy; }
+    }
+    // Bright flash wave
+    const sp = (elapsed - nazarFx.shatterMs) / 500;
+    if (sp < 1) {
+      ctx.strokeStyle = `rgba(128, 216, 255, ${1 - sp})`;
+      ctx.lineWidth = 6 * (1 - sp);
+      ctx.beginPath(); ctx.arc(0, 0, 80 + sp * 240, 0, Math.PI * 2); ctx.stroke();
+    }
+
+    // Flying crystalline glass shards
+    for (const sh of nazarFx.shards) {
+      sh.x += sh.vx;
+      sh.y += sh.vy;
+      sh.vy += 0.34;
+      sh.rot += sh.angVel;
+      ctx.save();
+      ctx.translate(sh.x, sh.y);
+      ctx.rotate(sh.rot);
+      ctx.fillStyle = sh.color;
+      ctx.strokeStyle = 'rgba(255,255,255,0.65)';
+      ctx.lineWidth = 1.2;
+      ctx.beginPath();
+      ctx.moveTo(0, -sh.size * 0.6);
+      ctx.lineTo(sh.size * 0.55, sh.size * 0.4);
+      ctx.lineTo(-sh.size * 0.5, sh.size * 0.5);
+      ctx.closePath();
+      ctx.fill();
+      ctx.stroke();
+      ctx.restore();
+    }
+  }
+
+  // Banner caption
+  ctx.font = '800 24px "Segoe UI", system-ui, sans-serif';
+  ctx.textAlign = 'center';
+  const txt = `🧿  ${nazarFx.label.toUpperCase()}  🧿`;
+  const bw = Math.max(400, ctx.measureText(txt).width + 64);
+  ctx.fillStyle = 'rgba(10, 22, 44, 0.88)';
+  ctx.strokeStyle = '#4fc3f7';
+  ctx.lineWidth = 2;
+  ctx.beginPath(); ctx.roundRect(-bw / 2, 150, bw, 54, 14); ctx.fill(); ctx.stroke();
+  ctx.fillStyle = '#e1f5fe';
+  ctx.fillText(txt, 0, 185);
+
+  ctx.restore();
+}
+
+// ── Çay Molası & Fetih Sayacı (Corner Widget) ───────────────────────────────
+function playTeaClinkSfx() {
+  if (!soundEnabled || soundVolume <= 0) return;
+  try {
+    if (!audioCtx) audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+    if (audioCtx.state === 'suspended') audioCtx.resume();
+    const now = audioCtx.currentTime;
+    // Authentic Turkish tea spoon clinking twice against tulip glass!
+    [0, 0.16].forEach(dt => {
+      const o = audioCtx.createOscillator();
+      const g = audioCtx.createGain();
+      o.type = 'sine';
+      o.frequency.setValueAtTime(2780, now + dt);
+      g.gain.setValueAtTime(0.22 * soundVolume, now + dt);
+      g.gain.exponentialRampToValueAtTime(0.0008, now + dt + 0.24);
+      o.connect(g).connect(audioCtx.destination);
+      o.start(now + dt);
+      o.stop(now + dt + 0.25);
+    });
+  } catch {}
+}
+
+function toggleCornerTimer(payload = {}) {
+  const kind = payload.kind || 'tea_break';
+  if (cornerTimer && cornerTimer.kind === kind) {
+    cornerTimer = null;
+    if (!whip && !whipGame && !hasBackgroundVisuals()) window.bridge.hideOverlay();
+    return;
+  }
+  const mins = Math.max(1, Number(payload.minutes) || (kind === 'pomodoro' ? 25 : 5));
+  const totalMs = mins * 60 * 1000;
+  cornerTimer = {
+    kind,
+    label: payload.label || (kind === 'pomodoro' ? 'FETİH ODAK SAYACI' : 'ÇAY MOLASI'),
+    startMs: performance.now(),
+    endMs: performance.now() + totalMs,
+    totalMs,
+  };
+  playTeaClinkSfx();
+}
+
+function updateAndDrawCornerTimer() {
+  if (!cornerTimer) return;
+  const nowMs = performance.now();
+  const remMs = cornerTimer.endMs - nowMs;
+  if (remMs <= 0) {
+    const finishedKind = cornerTimer.kind;
+    cornerTimer = null;
+    if (finishedKind === 'pomodoro') {
+      window.bridge.pomodoroFinished();
+    } else {
+      playTeaClinkSfx();
+      if (!whip && !whipGame && !hasBackgroundVisuals()) window.bridge.hideOverlay();
+    }
+    return;
+  }
+
+  const totalSec = Math.ceil(remMs / 1000);
+  const mm = String(Math.floor(totalSec / 60)).padStart(2, '0');
+  const ss = String(totalSec % 60).padStart(2, '0');
+  const prog = 1 - clamp(remMs / cornerTimer.totalMs, 0, 1);
+
+  const cw = 278, ch = 104;
+  const x = W - cw - 24;
+  const y = H - ch - 68;
+
+  ctx.save();
+  ctx.translate(x, y);
+
+  // Card background
+  ctx.fillStyle = 'rgba(18, 20, 28, 0.90)';
+  ctx.strokeStyle = cornerTimer.kind === 'tea_break' ? '#d84315' : '#f5c26b';
+  ctx.lineWidth = 2;
+  ctx.beginPath();
+  ctx.roundRect(0, 0, cw, ch, 16);
+  ctx.fill();
+  ctx.stroke();
+
+  if (cornerTimer.kind === 'tea_break') {
+    // Draw steaming Turkish Tulip Tea Glass (İnce Belli Bardak) + Simit!
+    ctx.save();
+    ctx.translate(46, 62);
+
+    // Saucer (çay tabağı - red/white rim)
+    ctx.fillStyle = '#eceff1';
+    ctx.strokeStyle = '#c62828';
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.ellipse(0, 18, 24, 6, 0, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+
+    // Tulip glass silhouette with crimson-amber tea ("tavşan kanı")
+    const teaGrad = ctx.createLinearGradient(0, -24, 0, 16);
+    teaGrad.addColorStop(0, '#d84315');
+    teaGrad.addColorStop(1, '#6d1006');
+    ctx.fillStyle = teaGrad;
+    ctx.strokeStyle = 'rgba(255,255,255,0.75)';
+    ctx.lineWidth = 1.8;
+    ctx.beginPath();
+    ctx.moveTo(-13, -24);
+    ctx.bezierCurveTo(-6, -6, -15, 6, -10, 16);
+    ctx.lineTo(10, 16);
+    ctx.bezierCurveTo(15, 6, 6, -6, 13, -24);
+    ctx.closePath();
+    ctx.fill();
+    ctx.stroke();
+
+    // Mini Sesame Simit leaning next to saucer
+    ctx.strokeStyle = '#c67c2b';
+    ctx.lineWidth = 5.5;
+    ctx.beginPath();
+    ctx.arc(24, 11, 9, 0, Math.PI * 2);
+    ctx.stroke();
+
+    // Rising steam wisps
+    ctx.strokeStyle = 'rgba(255,255,255,0.55)';
+    ctx.lineWidth = 1.8;
+    for (let s = -1; s <= 1; s++) {
+      const w = Math.sin(nowMs * 0.004 + s * 1.6) * 4;
+      ctx.beginPath();
+      ctx.moveTo(s * 6, -27);
+      ctx.quadraticCurveTo(s * 6 + w, -36, s * 6 - w * 0.6, -46);
+      ctx.stroke();
+    }
+    ctx.restore();
+  } else {
+    // Fetih Pomodoro circular gold progress emblem
+    ctx.save();
+    ctx.translate(48, 52);
+    ctx.strokeStyle = 'rgba(255,255,255,0.12)';
+    ctx.lineWidth = 5;
+    ctx.beginPath(); ctx.arc(0, 0, 26, 0, Math.PI * 2); ctx.stroke();
+
+    ctx.strokeStyle = '#ffd54f';
+    ctx.lineWidth = 5;
+    ctx.beginPath();
+    ctx.arc(0, 0, 26, -Math.PI / 2, -Math.PI / 2 + prog * Math.PI * 2);
+    ctx.stroke();
+
+    ctx.font = '22px "Segoe UI Emoji", sans-serif';
+    ctx.textAlign = 'center';
+    ctx.fillText('🦅', 0, 8);
+    ctx.restore();
+  }
+
+  // Timer text & progress bar
+  ctx.fillStyle = cornerTimer.kind === 'tea_break' ? '#ffab91' : '#ffe082';
+  ctx.font = '700 11.5px "Segoe UI", system-ui, sans-serif';
+  ctx.textAlign = 'left';
+  ctx.fillText(cornerTimer.label.toUpperCase(), 96, 30);
+
+  ctx.fillStyle = '#ffffff';
+  ctx.font = '800 32px Consolas, "Segoe UI", monospace';
+  ctx.fillText(`${mm}:${ss}`, 96, 66);
+
+  // Bottom progress line
+  ctx.fillStyle = 'rgba(255,255,255,0.12)';
+  ctx.beginPath(); ctx.roundRect(96, 78, 162, 5, 3); ctx.fill();
+  ctx.fillStyle = cornerTimer.kind === 'tea_break' ? '#ff7043' : '#ffd54f';
+  ctx.beginPath(); ctx.roundRect(96, 78, 162 * prog, 5, 3); ctx.fill();
+
+  ctx.restore();
+}
+
+// ── Whip Enemy Hunter Mini-Game (F10 — Bosses + Power-ups!) ─────────────────
+function playGameSfx(kind) {
+  if (!soundEnabled || soundVolume <= 0) return;
+  try {
+    if (!audioCtx) audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+    if (audioCtx.state === 'suspended') audioCtx.resume();
+    const now = audioCtx.currentTime;
+    const g = audioCtx.createGain();
+    g.connect(audioCtx.destination);
+
+    if (kind === 'hit' || kind === 'crit') {
+      const osc = audioCtx.createOscillator();
+      osc.type = kind === 'crit' ? 'sawtooth' : 'triangle';
+      osc.frequency.setValueAtTime(kind === 'crit' ? 295 : 190, now);
+      osc.frequency.exponentialRampToValueAtTime(52, now + 0.16);
+      g.gain.setValueAtTime((kind === 'crit' ? 0.34 : 0.24) * soundVolume, now);
+      g.gain.exponentialRampToValueAtTime(0.001, now + 0.18);
+      osc.connect(g);
+      osc.start(now);
+      osc.stop(now + 0.19);
+    } else if (kind === 'boom') {
+      const osc = audioCtx.createOscillator();
+      osc.type = 'sawtooth';
+      osc.frequency.setValueAtTime(120, now);
+      osc.frequency.exponentialRampToValueAtTime(28, now + 0.48);
+      g.gain.setValueAtTime(0.45 * soundVolume, now);
+      g.gain.exponentialRampToValueAtTime(0.001, now + 0.5);
+      osc.connect(g);
+      osc.start(now);
+      osc.stop(now + 0.52);
+    } else if (kind === 'powerup') {
+      [440, 554.37, 659.25, 880].forEach((f, idx) => {
+        const o = audioCtx.createOscillator();
+        const og = audioCtx.createGain();
+        o.type = 'sine';
+        o.frequency.value = f;
+        const t0 = now + idx * 0.05;
+        og.gain.setValueAtTime(0.2 * soundVolume, t0);
+        og.gain.exponentialRampToValueAtTime(0.001, t0 + 0.22);
+        o.connect(og).connect(audioCtx.destination);
+        o.start(t0);
+        o.stop(t0 + 0.24);
+      });
+    } else if (kind === 'hurt') {
+      const osc = audioCtx.createOscillator();
+      osc.type = 'sawtooth';
+      osc.frequency.setValueAtTime(150, now);
+      osc.frequency.linearRampToValueAtTime(65, now + 0.28);
+      g.gain.setValueAtTime(0.28 * soundVolume, now);
+      g.gain.exponentialRampToValueAtTime(0.001, now + 0.3);
+      osc.connect(g);
+      osc.start(now);
+      osc.stop(now + 0.31);
+    } else if (kind === 'wave') {
+      [330, 440, 554.37, 659.25].forEach((f, idx) => {
+        const o = audioCtx.createOscillator();
+        const og = audioCtx.createGain();
+        o.type = 'triangle';
+        o.frequency.value = f;
+        const t0 = now + idx * 0.06;
+        og.gain.setValueAtTime(0.16 * soundVolume, t0);
+        og.gain.exponentialRampToValueAtTime(0.001, t0 + 0.25);
+        o.connect(og).connect(audioCtx.destination);
+        o.start(t0);
+        o.stop(t0 + 0.26);
+      });
+    }
+  } catch {}
+}
+
+function startWhipGame() {
+  const localBest = Number(localStorage.getItem('mcrwhip_highscore') || 0) || 0;
+  const best = Math.max(localBest, configHighScore);
+  if (!mouseX && !mouseY) { mouseX = W * 0.5; mouseY = H * 0.5; }
+  whip = spawnWhip(mouseX, mouseY);
+  dropping = false;
+  prevMouseX = mouseX;
+  prevMouseY = mouseY;
+  handleAngle = P.baseTargetAngle;
+  handleAngVel = 0;
+
+  whipGame = {
+    score: 0,
+    highScore: best,
+    kills: 0,
+    wave: 1,
+    hp: 5,
+    maxHp: 5,
+    combo: 0,
+    comboUntil: 0,
+    overchargeUntil: 0,
+    bossSpawnedForWave: 0,
+    enemies: [],
+    powerups: [],
+    slashes: [],
+    popups: [],
+    particles: [],
+    shockwaves: [],
+    nextSpawnAt: performance.now() + 450,
+    nextPowerupAt: performance.now() + 5200,
+    shake: 0,
+    gameOver: false,
+    waveBannerUntil: performance.now() + 1600,
+    waveBannerText: '⚔️  DALGA 1 BAŞLADI!  ⚔️',
+  };
+  playGameSfx('wave');
+}
+
+function stopWhipGame() {
+  whipGame = null;
+  whip = null;
+  dropping = false;
+  if (hasBackgroundVisuals()) {
+    window.bridge.whipEnded();
+  } else {
+    window.bridge.hideOverlay();
+  }
+}
+
+function spawnGameBoss(nowMs) {
+  if (!whipGame) return;
+  const w = whipGame.wave;
+  const fromLeft = Math.random() < 0.5;
+  const hp = 12 + w * 3;
+  whipGame.enemies.push({
+    type: 'boss',
+    bossName: w % 6 === 0 ? '🤖 CLANKER PAŞA (BOSS)' : '🐉 404 SYNTAX EJDERİ (BOSS)',
+    x: fromLeft ? -70 : W + 70,
+    y: H * (0.28 + Math.random() * 0.4),
+    vx: 0,
+    vy: 0,
+    speed: 0.85 + Math.min(0.6, w * 0.05),
+    hp,
+    maxHp: hp,
+    r: 56,
+    dead: false,
+    rot: 0,
+    angVel: 0,
+    hitCooldownUntil: 0,
+    flashUntil: 0,
+    phase: Math.random() * Math.PI * 2,
+    bornAt: nowMs,
+  });
+}
+
+function spawnGamePowerup(nowMs) {
+  if (!whipGame || whipGame.powerups.length >= 2) return;
+  const kinds = ['barrel', 'overcharge', 'reinforce'];
+  const kind = kinds[Math.floor(Math.random() * kinds.length)];
+  const angle = Math.random() * Math.PI * 2;
+  const dist = 165 + Math.random() * Math.min(240, Math.min(W, H) * 0.25);
+  whipGame.powerups.push({
+    kind,
+    x: clamp(W * 0.5 + Math.cos(angle) * dist, 90, W - 90),
+    y: clamp(H * 0.52 + Math.sin(angle) * dist, 110, H - 90),
+    r: 28,
+    bornAt: nowMs,
+    expiresAt: nowMs + 11000,
+  });
+}
+
+function spawnGameEnemy(nowMs) {
+  if (!whipGame) return;
+  const w = whipGame.wave;
+  const edgeRoll = Math.random();
+  let x, y;
+  if (edgeRoll < 0.38) {
+    x = -45;
+    y = 110 + Math.random() * (H - 190);
+  } else if (edgeRoll < 0.76) {
+    x = W + 45;
+    y = 110 + Math.random() * (H - 190);
+  } else {
+    x = 80 + Math.random() * (W - 160);
+    y = -45;
+  }
+
+  const typeRoll = Math.random();
+  let type = 'imp';
+  if (w >= 2 && typeRoll > 0.72) type = 'brute';
+  else if (typeRoll > 0.44) type = 'bat';
+
+  const baseSpeed = type === 'brute' ? 1.35 : (type === 'bat' ? 2.25 : 2.05);
+  const speed = baseSpeed + Math.min(2.3, (w - 1) * 0.21) + Math.random() * 0.35;
+  const hp = type === 'brute' ? 2 : 1;
+  const radius = type === 'brute' ? 32 : (type === 'bat' ? 23 : 24);
+
+  whipGame.enemies.push({
+    type,
+    x, y,
+    vx: 0, vy: 0,
+    speed,
+    hp,
+    maxHp: hp,
+    r: radius,
+    dead: false,
+    rot: 0,
+    angVel: 0,
+    hitCooldownUntil: 0,
+    flashUntil: 0,
+    phase: Math.random() * Math.PI * 2,
+    bornAt: nowMs,
+  });
+}
+
+function distToSegmentSq(px, py, ax, ay, bx, by) {
+  const abx = bx - ax, aby = by - ay;
+  const lenSq = abx * abx + aby * aby || 0.0001;
+  const t = clamp(((px - ax) * abx + (py - ay) * aby) / lenSq, 0, 1);
+  const cx = ax + abx * t, cy = ay + aby * t;
+  const dx = px - cx, dy = py - cy;
+  return dx * dx + dy * dy;
+}
+
+function checkWhipHitCircle(cx, cy, radius) {
+  if (!whip) return null;
+  let bestHit = null;
+  const hitR2 = (radius + 11) * (radius + 11);
+  for (let s = 5; s < whip.length; s++) {
+    const pt = whip[s];
+    const prev = whip[s - 1];
+    const svx = pt.x - pt.px;
+    const svy = pt.y - pt.py;
+    const segVel = Math.hypot(svx, svy);
+    if (segVel < 12.0) continue;
+    const dLink = distToSegmentSq(cx, cy, prev.x, prev.y, pt.x, pt.y);
+    const dSweep = distToSegmentSq(cx, cy, pt.px, pt.py, pt.x, pt.y);
+    if (dLink <= hitR2 || dSweep <= hitR2) {
+      if (!bestHit || segVel > bestHit.segVel) {
+        bestHit = { segIdx: s, segVel, svx, svy, x: pt.x, y: pt.y };
+      }
+    }
+  }
+  return bestHit;
+}
+
+function drawPowerupItem(pu, nowMs) {
+  const bob = Math.sin(nowMs * 0.006 + pu.bornAt) * 5;
+  ctx.save();
+  ctx.translate(pu.x, pu.y + bob);
+
+  // Pulsing ring
+  const glowCol = pu.kind === 'barrel' ? '#ff5722' : (pu.kind === 'overcharge' ? '#40c4ff' : '#ffd54f');
+  ctx.strokeStyle = glowCol;
+  ctx.lineWidth = 2.5;
+  ctx.beginPath();
+  ctx.arc(0, 0, pu.r + 4 + Math.sin(nowMs * 0.01) * 3, 0, Math.PI * 2);
+  ctx.stroke();
+
+  if (pu.kind === 'barrel') {
+    // 🧨 Barut Fıçısı
+    ctx.fillStyle = '#6d3b1a';
+    ctx.strokeStyle = '#111';
+    ctx.lineWidth = 2.2;
+    ctx.beginPath();
+    ctx.roundRect(-20, -24, 40, 48, 9);
+    ctx.fill();
+    ctx.stroke();
+    ctx.fillStyle = '#37474f';
+    ctx.fillRect(-21, -15, 42, 5);
+    ctx.fillRect(-21, 10, 42, 5);
+    ctx.fillStyle = '#ff5252';
+    ctx.font = '800 10px "Segoe UI", sans-serif';
+    ctx.textAlign = 'center';
+    ctx.fillText('BARUT', 0, 4);
+    // Sparking fuse on top
+    ctx.fillStyle = '#ffd54f';
+    ctx.beginPath();
+    ctx.arc(4, -29, 4 + Math.random() * 2, 0, Math.PI * 2);
+    ctx.fill();
+  } else {
+    ctx.fillStyle = 'rgba(18, 22, 34, 0.92)';
+    ctx.beginPath();
+    ctx.arc(0, 0, pu.r, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+    ctx.font = '24px "Segoe UI Emoji", sans-serif';
+    ctx.textAlign = 'center';
+    ctx.fillText(pu.kind === 'overcharge' ? '⚡' : '⚔️', 0, 9);
+  }
+  ctx.restore();
+}
+
+function drawEnemySprite(e, nowMs) {
+  ctx.save();
+  ctx.translate(e.x, e.y);
+  ctx.rotate(e.rot);
+  const facing = e.x < W / 2 ? 1 : -1;
+  if (!e.dead) ctx.scale(facing, 1);
+
+  const isFlashing = nowMs < e.flashUntil;
+
+  if (e.type === 'boss') {
+    // Dev 404 Syntax Ejderi / Clanker Paşa Boss!
+    const hover = e.dead ? 0 : Math.sin(nowMs * 0.007 + e.phase) * 8;
+    ctx.translate(0, hover);
+
+    // Boss fiery wings / shoulders
+    ctx.fillStyle = isFlashing ? '#fff' : '#880e4f';
+    ctx.strokeStyle = '#ffd54f';
+    ctx.lineWidth = 2.5;
+    [-1, 1].forEach(s => {
+      ctx.beginPath();
+      ctx.moveTo(s * 28, -14);
+      ctx.quadraticCurveTo(s * 74, -52, s * 66, 8);
+      ctx.quadraticCurveTo(s * 46, 22, s * 28, 16);
+      ctx.closePath();
+      ctx.fill();
+      ctx.stroke();
+    });
+
+    // Armored core body
+    ctx.fillStyle = isFlashing ? '#fff' : '#1f122b';
+    ctx.strokeStyle = '#ff1744';
+    ctx.lineWidth = 3.5;
+    ctx.beginPath();
+    ctx.arc(0, 0, 48, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+
+    // Giant horns / crown
+    ctx.fillStyle = '#ffd54f';
+    ctx.beginPath();
+    ctx.moveTo(-26, -38); ctx.lineTo(-36, -68); ctx.lineTo(-10, -45);
+    ctx.moveTo(26, -38); ctx.lineTo(36, -68); ctx.lineTo(10, -45);
+    ctx.fill();
+
+    // Fierce glowing boss eyes & "404" chest emblem
+    ctx.fillStyle = '#ff1744';
+    ctx.beginPath();
+    ctx.arc(-14, -10, 7, 0, Math.PI * 2);
+    ctx.arc(14, -10, 7, 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.fillStyle = '#ffd54f';
+    ctx.font = '900 16px Consolas, monospace';
+    ctx.textAlign = 'center';
+    ctx.fillText('404', 0, 22);
+  } else if (e.type === 'imp') {
+    const bounce = e.dead ? 0 : Math.abs(Math.sin(nowMs * 0.015 + e.phase)) * 6;
+    ctx.translate(0, -bounce);
+    if (!e.dead) {
+      ctx.fillStyle = 'rgba(0,0,0,0.32)';
+      ctx.beginPath();
+      ctx.ellipse(0, bounce + 20, 18, 5, 0, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    ctx.fillStyle = '#ff5252';
+    ctx.strokeStyle = '#111';
+    ctx.lineWidth = 2;
+    [-1, 1].forEach(s => {
+      ctx.beginPath();
+      ctx.moveTo(s * 9, -14);
+      ctx.quadraticCurveTo(s * 18, -28, s * 13, -31);
+      ctx.lineTo(s * 4, -18);
+      ctx.closePath();
+      ctx.fill();
+      ctx.stroke();
+    });
+    ctx.fillStyle = isFlashing ? '#fff' : '#6a1b9a';
+    ctx.beginPath(); ctx.arc(0, 0, 21, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
+    ctx.fillStyle = '#ffeb3b';
+    ctx.beginPath();
+    ctx.arc(6, -4, 4.2, 0, Math.PI * 2);
+    ctx.arc(-4, -4, 3.6, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.strokeStyle = '#ff8a80';
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.moveTo(-8, 7);
+    ctx.lineTo(-3, 11); ctx.lineTo(2, 7); ctx.lineTo(7, 11); ctx.lineTo(11, 6);
+    ctx.stroke();
+  } else if (e.type === 'bat') {
+    const flap = e.dead ? 0.3 : Math.sin(nowMs * 0.026 + e.phase) * 0.65;
+    [-1, 1].forEach(s => {
+      ctx.save();
+      ctx.scale(s, 1);
+      ctx.rotate(flap);
+      ctx.fillStyle = isFlashing ? '#fff' : '#263238';
+      ctx.strokeStyle = '#ff1744';
+      ctx.lineWidth = 1.8;
+      ctx.beginPath();
+      ctx.moveTo(8, -2);
+      ctx.quadraticCurveTo(26, -20, 36, -4);
+      ctx.quadraticCurveTo(24, 4, 18, 12);
+      ctx.quadraticCurveTo(11, 6, 8, 4);
+      ctx.closePath();
+      ctx.fill();
+      ctx.stroke();
+      ctx.restore();
+    });
+    ctx.fillStyle = isFlashing ? '#fff' : '#11171d';
+    ctx.strokeStyle = '#ff1744';
+    ctx.lineWidth = 2;
+    ctx.beginPath(); ctx.arc(0, 0, 15, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
+    ctx.fillStyle = '#ff1744';
+    ctx.beginPath(); ctx.roundRect(-6, -5, 15, 6, 3); ctx.fill();
+  } else {
+    const stomp = e.dead ? 0 : Math.abs(Math.sin(nowMs * 0.01 + e.phase)) * 5;
+    ctx.translate(0, -stomp);
+    ctx.fillStyle = isFlashing ? '#fff' : '#37474f';
+    ctx.strokeStyle = '#111';
+    ctx.lineWidth = 2.6;
+    ctx.beginPath(); ctx.roundRect(-26, -28, 52, 54, 12); ctx.fill(); ctx.stroke();
+    if (e.hp >= 2) {
+      ctx.fillStyle = '#78909c';
+      ctx.beginPath(); ctx.roundRect(-28, -32, 56, 22, 7); ctx.fill(); ctx.stroke();
+      ctx.fillStyle = '#cfd8dc';
+      ctx.beginPath();
+      ctx.moveTo(-6, -32); ctx.lineTo(0, -45); ctx.lineTo(6, -32);
+      ctx.closePath();
+      ctx.fill();
+      ctx.stroke();
+    }
+    ctx.fillStyle = e.hp === 1 ? '#ff1744' : '#ffb300';
+    ctx.beginPath();
+    ctx.arc(-7, -6, 4.5, 0, Math.PI * 2);
+    ctx.arc(9, -6, 4.5, 0, Math.PI * 2);
+    ctx.fill();
+    if (!e.dead) {
+      for (let h = 0; h < e.maxHp; h++) {
+        ctx.fillStyle = h < e.hp ? '#ff5252' : 'rgba(255,255,255,0.2)';
+        ctx.fillRect(-13 + h * 15, -42, 11, 4);
+      }
+    }
+  }
+
+  ctx.restore();
+}
+
+function killEnemyWithReward(g, e, angle, launchMag, isCrit, nowMs) {
+  e.dead = true;
+  e.vx = Math.cos(angle) * launchMag;
+  e.vy = Math.sin(angle) * launchMag - 6;
+  e.angVel = (Math.cos(angle) >= 0 ? 1 : -1) * (0.18 + Math.random() * 0.22);
+
+  g.kills++;
+  g.combo = nowMs <= g.comboUntil ? g.combo + 1 : 1;
+  g.comboUntil = nowMs + 2600;
+
+  const isBoss = e.type === 'boss';
+  const basePts = isBoss ? 1500 : (e.type === 'brute' ? 300 : (e.type === 'bat' ? 150 : 100));
+  const mult = Math.min(8, 1 + Math.floor((g.combo - 1) / 2));
+  const pts = basePts * mult * (isCrit && !isBoss ? 2 : 1);
+  g.score += pts;
+
+  let newBest = 0;
+  if (g.score > g.highScore) {
+    g.highScore = g.score;
+    newBest = g.highScore;
+    configHighScore = g.highScore;
+    try { localStorage.setItem('mcrwhip_highscore', String(g.highScore)); } catch {}
+  }
+  window.bridge.recordStat({ kills: 1, bosses: isBoss ? 1 : 0, highScore: newBest });
+
+  const tag = isBoss ? `🏆 BOSS YIKILDI! +${pts}` : (isCrit ? `⚡ ŞAK! +${pts}` : `+${pts}`);
+  g.popups.push({
+    x: e.x, y: e.y - 28,
+    text: g.combo >= 3 && !isBoss ? `${tag} (x${g.combo})` : tag,
+    color: isBoss || isCrit ? '#ffd54f' : '#ffffff',
+    life: 1,
+    big: isBoss || isCrit,
+  });
+
+  const newWave = 1 + Math.floor(g.kills / 10);
+  if (newWave > g.wave) {
+    g.wave = newWave;
+    g.waveBannerUntil = nowMs + 1900;
+    if (g.wave % 3 === 0 && g.bossSpawnedForWave < g.wave) {
+      g.bossSpawnedForWave = g.wave;
+      g.waveBannerText = `🐉  DALGA ${g.wave} — BOSS SAVAŞI!  🐉`;
+      spawnGameBoss(nowMs);
+    } else {
+      g.waveBannerText = `⚔️  DALGA ${g.wave} BAŞLADI!  ⚔️`;
+    }
+    playGameSfx('wave');
+  }
+}
+
+function updateAndDrawWhipGame() {
+  if (!whipGame) return;
+  const g = whipGame;
+  const nowMs = performance.now();
+  const fortX = W * 0.5;
+  const fortY = H * 0.52;
+  const fortR = 44;
+  const isOvercharged = nowMs < g.overchargeUntil;
+
+  if (g.combo > 0 && nowMs > g.comboUntil) g.combo = 0;
+
+  if (!g.gameOver && nowMs >= g.nextSpawnAt) {
+    spawnGameEnemy(nowMs);
+    const interval = Math.max(400, 1280 - (g.wave - 1) * 100);
+    g.nextSpawnAt = nowMs + interval * (0.75 + Math.random() * 0.5);
+  }
+
+  if (!g.gameOver && nowMs >= g.nextPowerupAt) {
+    spawnGamePowerup(nowMs);
+    g.nextPowerupAt = nowMs + 9500 + Math.random() * 5000;
+  }
+
+  if (g.shake > 0.2) g.shake *= 0.86; else g.shake = 0;
+  const sx = (Math.random() - 0.5) * g.shake;
+  const sy = (Math.random() - 0.5) * g.shake;
+
+  ctx.save();
+  ctx.translate(sx, sy);
+
+  ctx.fillStyle = 'rgba(10, 12, 18, 0.44)';
+  ctx.fillRect(-20, -20, W + 40, H + 40);
+
+  // Draw central Fez Stronghold
+  const pulse = 1 + Math.sin(nowMs * 0.005) * 0.05;
+  ctx.save();
+  ctx.translate(fortX, fortY);
+
+  const aura = ctx.createRadialGradient(0, 0, fortR * 0.4, 0, 0, fortR * 2.1);
+  aura.addColorStop(0, isOvercharged ? 'rgba(64, 196, 255, 0.42)' : 'rgba(227, 10, 23, 0.28)');
+  aura.addColorStop(1, 'rgba(227, 10, 23, 0)');
+  ctx.fillStyle = aura;
+  ctx.beginPath(); ctx.arc(0, 0, fortR * 2.1 * pulse, 0, Math.PI * 2); ctx.fill();
+
+  ctx.strokeStyle = isOvercharged ? '#40c4ff' : 'rgba(245, 194, 107, 0.65)';
+  ctx.lineWidth = 3;
+  ctx.setLineDash([10, 7]);
+  ctx.save();
+  ctx.rotate(nowMs * 0.0008);
+  ctx.beginPath(); ctx.arc(0, 0, fortR + 8, 0, Math.PI * 2); ctx.stroke();
+  ctx.restore();
+  ctx.setLineDash([]);
+
+  ctx.fillStyle = '#181b24';
+  ctx.strokeStyle = '#e30a17';
+  ctx.lineWidth = 3;
+  ctx.beginPath(); ctx.arc(0, 0, fortR, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
+
+  ctx.fillStyle = '#d10a17';
+  ctx.strokeStyle = '#111';
+  ctx.lineWidth = 2;
+  ctx.beginPath();
+  ctx.moveTo(-16, 14); ctx.lineTo(-12, -14); ctx.lineTo(12, -14); ctx.lineTo(16, 14);
+  ctx.closePath(); ctx.fill(); ctx.stroke();
+
+  ctx.strokeStyle = '#111';
+  ctx.lineWidth = 2.5;
+  ctx.beginPath(); ctx.moveTo(0, -14); ctx.quadraticCurveTo(-18, -10, -20, 10); ctx.stroke();
+
+  ctx.font = '15px "Segoe UI Emoji", sans-serif';
+  ctx.textAlign = 'center';
+  const hearts = '❤️'.repeat(Math.max(0, g.hp)) + '🖤'.repeat(Math.max(0, g.maxHp - g.hp));
+  ctx.fillText(hearts, 0, fortR + 24);
+  ctx.restore();
+
+  // Power-ups update & whip hit check
+  for (let pIdx = g.powerups.length - 1; pIdx >= 0; pIdx--) {
+    const pu = g.powerups[pIdx];
+    if (nowMs > pu.expiresAt) { g.powerups.splice(pIdx, 1); continue; }
+    drawPowerupItem(pu, nowMs);
+
+    if (!g.gameOver) {
+      const hit = checkWhipHitCircle(pu.x, pu.y, pu.r);
+      if (hit) {
+        g.powerups.splice(pIdx, 1);
+        if (pu.kind === 'barrel') {
+          // 🧨 BARUT FIÇISI PATLAMASI!
+          playGameSfx('boom');
+          g.shake = 24;
+          g.shockwaves.push({ x: pu.x, y: pu.y, r: 20, maxR: 290, color: '#ff5722', life: 1 });
+          g.popups.push({ x: pu.x, y: pu.y - 24, text: '💥 BARUT FIÇISI PATLADI!', color: '#ffab40', life: 1, big: true });
+          for (const en of g.enemies) {
+            if (en.dead) continue;
+            const d = Math.hypot(en.x - pu.x, en.y - pu.y);
+            if (d <= 290) {
+              const blastAng = Math.atan2(en.y - pu.y, en.x - pu.x);
+              en.hp -= en.type === 'boss' ? 6 : 99;
+              en.flashUntil = nowMs + 160;
+              if (en.hp <= 0) killEnemyWithReward(g, en, blastAng, 18, true, nowMs);
+              else { en.vx = Math.cos(blastAng) * 14; en.vy = Math.sin(blastAng) * 14; }
+            }
+          }
+        } else if (pu.kind === 'overcharge') {
+          // ⚡ YILDIRIM GÜCÜ + CAN!
+          playGameSfx('powerup');
+          g.overchargeUntil = nowMs + 8000;
+          g.hp = Math.min(g.maxHp, g.hp + 1);
+          g.popups.push({ x: pu.x, y: pu.y - 24, text: '⚡ YILDIRIM KIRBACI + ❤️ CAN!', color: '#40c4ff', life: 1, big: true });
+        } else if (pu.kind === 'reinforce') {
+          // ⚔️ YENİÇERİ DESTEK ÇAĞRISI!
+          playGameSfx('powerup');
+          startJanissaryRaid({ label: 'YENİÇERİ DESTEK BÖLÜĞÜ YETİŞTİ!' });
+          g.shake = 18;
+          g.popups.push({ x: pu.x, y: pu.y - 24, text: '⚔️ YENİÇERİ DESTEĞİ!', color: '#ffd54f', life: 1, big: true });
+          for (const en of g.enemies) {
+            if (en.dead) continue;
+            en.hp -= en.type === 'boss' ? 5 : 99;
+            if (en.hp <= 0) killEnemyWithReward(g, en, -Math.PI / 3, 16, true, nowMs);
+          }
+        }
+      }
+    }
+  }
+
+  // Shockwaves
+  for (let i = g.shockwaves.length - 1; i >= 0; i--) {
+    const sw = g.shockwaves[i];
+    sw.r = lerp(sw.r, sw.maxR, 0.18);
+    sw.life -= 0.05;
+    if (sw.life <= 0) { g.shockwaves.splice(i, 1); continue; }
+    ctx.strokeStyle = sw.color;
+    ctx.globalAlpha = sw.life;
+    ctx.lineWidth = 6 * sw.life;
+    ctx.beginPath(); ctx.arc(sw.x, sw.y, sw.r, 0, Math.PI * 2); ctx.stroke();
+    ctx.globalAlpha = 1;
+  }
+
+  // Update & check whip hits on enemies
+  let activeBoss = null;
+  for (let idx = g.enemies.length - 1; idx >= 0; idx--) {
+    const e = g.enemies[idx];
+
+    if (e.dead) {
+      e.x += e.vx; e.y += e.vy; e.vy += 0.52; e.rot += e.angVel;
+      if (e.y > H + 140 || e.x < -180 || e.x > W + 180) {
+        g.enemies.splice(idx, 1);
+        continue;
+      }
+      drawEnemySprite(e, nowMs);
+      continue;
+    }
+
+    if (e.type === 'boss') activeBoss = e;
+
+    const dx = fortX - e.x;
+    const dy = fortY - e.y;
+    const dist = Math.hypot(dx, dy) || 1;
+    const nx = dx / dist, ny = dy / dist;
+
+    if (e.type === 'bat') {
+      const perpX = -ny, perpY = nx;
+      const weave = Math.sin(nowMs * 0.008 + e.phase) * 1.9;
+      e.x += nx * e.speed + perpX * weave;
+      e.y += ny * e.speed + perpY * weave;
+    } else {
+      e.x += nx * e.speed + e.vx;
+      e.y += ny * e.speed + e.vy;
+      e.vx *= 0.85;
+      e.vy *= 0.85;
+    }
+
+    if (!g.gameOver && dist < fortR + e.r * 0.65) {
+      const hpLoss = e.type === 'boss' ? 2 : 1;
+      g.enemies.splice(idx, 1);
+      g.hp = Math.max(0, g.hp - hpLoss);
+      g.combo = 0;
+      g.shake = 20;
+      playGameSfx('hurt');
+      g.popups.push({ x: fortX, y: fortY - 30, text: `-${hpLoss} CAN!`, color: '#ff5252', life: 1, big: true });
+      if (g.hp <= 0) g.gameOver = true;
+      continue;
+    }
+
+    if (whip && !g.gameOver && nowMs >= e.hitCooldownUntil) {
+      const bestHit = checkWhipHitCircle(e.x, e.y, e.r);
+      if (bestHit) {
+        const isTipCrit = isOvercharged || (bestHit.segIdx >= whip.length - 6 && bestHit.segVel >= 24);
+        const dmg = isTipCrit ? 2 : 1;
+        e.hp -= dmg;
+        e.hitCooldownUntil = nowMs + 185;
+        e.flashUntil = nowMs + 110;
+
+        const angle = Math.atan2(bestHit.svy, bestHit.svx);
+        g.slashes.push({ x: e.x, y: e.y, angle, crit: isTipCrit, life: 1 });
+
+        for (let k = 0; k < (isTipCrit ? 18 : 10); k++) {
+          const a = Math.random() * Math.PI * 2;
+          const sp = 2 + Math.random() * 7;
+          g.particles.push({
+            x: e.x, y: e.y,
+            vx: Math.cos(a) * sp + bestHit.svx * 0.18,
+            vy: Math.sin(a) * sp + bestHit.svy * 0.18,
+            color: isOvercharged ? '#40c4ff' : (isTipCrit ? '#ffd54f' : '#ff5252'),
+            r: 2 + Math.random() * 3.5,
+            life: 1,
+          });
+        }
+
+        if (e.hp <= 0) {
+          const launchMag = clamp(bestHit.segVel * 0.45, 9, 24);
+          if (isTipCrit) playCrackSound();
+          playGameSfx(isTipCrit ? 'crit' : 'hit');
+          g.shake = Math.max(g.shake, e.type === 'boss' ? 24 : (isTipCrit ? 14 : 7));
+          killEnemyWithReward(g, e, angle, launchMag, isTipCrit, nowMs);
+        } else {
+          const kb = e.type === 'boss' ? 5 : 11;
+          e.vx = Math.cos(angle) * kb;
+          e.vy = Math.sin(angle) * kb;
+          g.shake = Math.max(g.shake, 6);
+          playGameSfx(isTipCrit ? 'crit' : 'hit');
+          if (e.type === 'boss') {
+            g.popups.push({ x: e.x, y: e.y - 54, text: isTipCrit ? `⚡ -${dmg}` : `-${dmg}`, color: '#ffd54f', life: 0.8, big: isTipCrit });
+          } else {
+            g.popups.push({ x: e.x, y: e.y - 28, text: 'ZIRH KIRILDI!', color: '#ffb74d', life: 1, big: false });
+          }
+        }
+      }
+    }
+
+    drawEnemySprite(e, nowMs);
+  }
+
+  // Slash arcs
+  for (let i = g.slashes.length - 1; i >= 0; i--) {
+    const sl = g.slashes[i];
+    sl.life -= 0.09;
+    if (sl.life <= 0) { g.slashes.splice(i, 1); continue; }
+    ctx.save();
+    ctx.translate(sl.x, sl.y);
+    ctx.rotate(sl.angle);
+    ctx.strokeStyle = sl.crit ? `rgba(255, 224, 102, ${sl.life})` : `rgba(255, 255, 255, ${sl.life})`;
+    ctx.lineWidth = (sl.crit ? 7 : 4.5) * sl.life;
+    ctx.beginPath();
+    ctx.arc(0, 0, 38 + (1 - sl.life) * 22, -0.85, 0.85);
+    ctx.stroke();
+    ctx.restore();
+  }
+
+  // Burst particles
+  for (let i = g.particles.length - 1; i >= 0; i--) {
+    const pt = g.particles[i];
+    pt.x += pt.vx; pt.y += pt.vy; pt.vy += 0.18; pt.life -= 0.04;
+    if (pt.life <= 0) { g.particles.splice(i, 1); continue; }
+    ctx.fillStyle = pt.color;
+    ctx.globalAlpha = pt.life;
+    ctx.beginPath(); ctx.arc(pt.x, pt.y, pt.r, 0, Math.PI * 2); ctx.fill();
+    ctx.globalAlpha = 1;
+  }
+
+  // Popups
+  for (let i = g.popups.length - 1; i >= 0; i--) {
+    const pp = g.popups[i];
+    pp.y -= 1.3; pp.life -= 0.024;
+    if (pp.life <= 0) { g.popups.splice(i, 1); continue; }
+    ctx.save();
+    ctx.globalAlpha = clamp(pp.life * 1.2, 0, 1);
+    ctx.font = pp.big ? '800 22px "Segoe UI", sans-serif' : '700 16px "Segoe UI", sans-serif';
+    ctx.textAlign = 'center';
+    ctx.strokeStyle = 'rgba(0,0,0,0.8)';
+    ctx.lineWidth = 4;
+    ctx.strokeText(pp.text, pp.x, pp.y);
+    ctx.fillStyle = pp.color;
+    ctx.fillText(pp.text, pp.x, pp.y);
+    ctx.restore();
+  }
+
+  // Top HUD Bar
+  ctx.save();
+  const hudW = 740, hudH = 54;
+  const hudX = (W - hudW) / 2, hudY = 18;
+  ctx.fillStyle = 'rgba(15, 17, 24, 0.90)';
+  ctx.strokeStyle = isOvercharged ? '#40c4ff' : 'rgba(227, 10, 23, 0.7)';
+  ctx.lineWidth = 1.8;
+  ctx.beginPath(); ctx.roundRect(hudX, hudY, hudW, hudH, 14); ctx.fill(); ctx.stroke();
+
+  ctx.fillStyle = '#fff';
+  ctx.font = '700 16px "Segoe UI", system-ui, sans-serif';
+  ctx.textAlign = 'left';
+  ctx.fillText(`🎯 SKOR: ${g.score}`, hudX + 20, hudY + 33);
+  ctx.fillStyle = '#ffb74d';
+  ctx.fillText(`DALGA ${g.wave}`, hudX + 185, hudY + 33);
+  ctx.fillStyle = '#9aa1b2';
+  ctx.font = '600 13px "Segoe UI", system-ui, sans-serif';
+  ctx.fillText(`LEŞ: ${g.kills}  •  REKOR: ${g.highScore}`, hudX + 285, hudY + 32);
+
+  if (isOvercharged) {
+    ctx.fillStyle = '#40c4ff';
+    ctx.font = '700 13px "Segoe UI", sans-serif';
+    ctx.fillText(`⚡ YILDIRIM: ${Math.ceil((g.overchargeUntil - nowMs) / 1000)}sn`, hudX + 475, hudY + 32);
+  }
+
+  ctx.fillStyle = '#ff5252';
+  ctx.font = '700 12.5px "Segoe UI", system-ui, sans-serif';
+  ctx.textAlign = 'right';
+  ctx.fillText('🖱️ Sağ Tık: Kapat', hudX + hudW - 18, hudY + 32);
+  ctx.restore();
+
+  // Boss HP Bar below HUD!
+  if (activeBoss && !g.gameOver) {
+    const bw = 460, bh = 22;
+    const bx = (W - bw) / 2, by = 84;
+    ctx.save();
+    ctx.fillStyle = 'rgba(20, 10, 24, 0.9)';
+    ctx.strokeStyle = '#ffd54f';
+    ctx.lineWidth = 1.8;
+    ctx.beginPath(); ctx.roundRect(bx, by, bw, bh, 8); ctx.fill(); ctx.stroke();
+
+    const ratio = clamp(activeBoss.hp / activeBoss.maxHp, 0, 1);
+    const bossGrad = ctx.createLinearGradient(bx, 0, bx + bw, 0);
+    bossGrad.addColorStop(0, '#d50000');
+    bossGrad.addColorStop(1, '#ff6d00');
+    ctx.fillStyle = bossGrad;
+    ctx.beginPath(); ctx.roundRect(bx + 2, by + 2, (bw - 4) * ratio, bh - 4, 6); ctx.fill();
+
+    ctx.fillStyle = '#fff';
+    ctx.font = '800 11.5px "Segoe UI", sans-serif';
+    ctx.textAlign = 'center';
+    ctx.fillText(`${activeBoss.bossName}  (${activeBoss.hp}/${activeBoss.maxHp})`, W / 2, by + 15);
+    ctx.restore();
+  }
+
+  // Wave announcement banner
+  if (!g.gameOver && nowMs < g.waveBannerUntil) {
+    const rem = (g.waveBannerUntil - nowMs) / 1900;
+    ctx.save();
+    ctx.globalAlpha = Math.min(1, rem * 2.5);
+    ctx.font = '800 32px "Segoe UI", system-ui, sans-serif';
+    ctx.textAlign = 'center';
+    ctx.fillStyle = '#ffd54f';
+    ctx.shadowColor = 'rgba(227,10,23,0.9)';
+    ctx.shadowBlur = 16;
+    ctx.fillText(g.waveBannerText, W / 2, 140);
+    ctx.restore();
+  }
+
+  // Game Over card
+  if (g.gameOver) {
+    ctx.save();
+    ctx.fillStyle = 'rgba(8, 9, 14, 0.72)';
+    ctx.fillRect(0, 0, W, H);
+
+    const cw = 460, ch = 230;
+    const cx = (W - cw) / 2, cy = (H - ch) / 2;
+    ctx.fillStyle = '#181b24';
+    ctx.strokeStyle = '#e30a17';
+    ctx.lineWidth = 2.5;
+    ctx.beginPath(); ctx.roundRect(cx, cy, cw, ch, 18); ctx.fill(); ctx.stroke();
+
+    ctx.textAlign = 'center';
+    ctx.fillStyle = '#ff5252';
+    ctx.font = '800 30px "Segoe UI", system-ui, sans-serif';
+    ctx.fillText('SANCAK DÜŞTÜ!', W / 2, cy + 56);
+
+    ctx.fillStyle = '#fff';
+    ctx.font = '700 20px "Segoe UI", system-ui, sans-serif';
+    ctx.fillText(`Skorun: ${g.score}   •   Rekor: ${g.highScore}`, W / 2, cy + 104);
+
+    ctx.fillStyle = '#9aa1b2';
+    ctx.font = '600 14px "Segoe UI", system-ui, sans-serif';
+    ctx.fillText(`Ulaşılan Dalga: ${g.wave}   •   Avlanan Düşman: ${g.kills}`, W / 2, cy + 136);
+
+    ctx.fillStyle = '#ffd54f';
+    ctx.font = '700 15px "Segoe UI", system-ui, sans-serif';
+    ctx.fillText('🖱️ Sol Tık: Tekrar Oyna     |     🖱️ Sağ Tık: Oyunu Kapat', W / 2, cy + 188);
+    ctx.restore();
+  }
+
+  ctx.restore();
+}
+
+// ── Whip Skin FX & Rendering ────────────────────────────────────────────────
+function updateAndDrawSkinEffects() {
+  for (let i = skinBolts.length - 1; i >= 0; i--) {
+    const b = skinBolts[i];
+    b.life -= 0.08;
+    if (b.life <= 0) { skinBolts.splice(i, 1); continue; }
+    ctx.save();
+    ctx.strokeStyle = b.color;
+    ctx.shadowColor = '#40c4ff';
+    ctx.shadowBlur = 16;
+    ctx.globalAlpha = b.life;
+    ctx.lineWidth = 4.5 * b.life;
+    ctx.beginPath();
+    ctx.moveTo(b.pts[0].x, b.pts[0].y);
+    for (let k = 1; k < b.pts.length; k++) ctx.lineTo(b.pts[k].x, b.pts[k].y);
+    ctx.stroke();
+    ctx.restore();
+  }
+
+  for (let i = skinParticles.length - 1; i >= 0; i--) {
+    const sp = skinParticles[i];
+    sp.x += sp.vx;
+    sp.y += sp.vy;
+    sp.life -= 0.045;
+    if (sp.life <= 0) { skinParticles.splice(i, 1); continue; }
+    ctx.fillStyle = sp.color;
+    ctx.globalAlpha = sp.life;
+    ctx.beginPath();
+    ctx.arc(sp.x, sp.y, sp.r * sp.life, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.globalAlpha = 1;
+  }
+}
+
+function drawSkinnedWhip() {
+  if (!whip || whip.length < 2) return;
+  const nowMs = performance.now();
+  const activeSkin = (whipGame && whipGame.overchargeUntil > nowMs) ? 'lightning' : whipSkin;
+
+  // Emit continuous motion trail particles for elemental skins
+  if (activeSkin !== 'classic' && !dropping) {
+    for (let i = 6; i < whip.length; i += 3) {
+      const p = whip[i];
+      const v = Math.hypot(p.x - p.px, p.y - p.py);
+      if (v > 6 && Math.random() < 0.45) {
+        let col = '#ff7043';
+        if (activeSkin === 'fire') col = Math.random() < 0.5 ? '#ff5722' : '#ffca28';
+        else if (activeSkin === 'lightning') col = '#80d8ff';
+        else if (activeSkin === 'ottoman') col = '#ffd54f';
+        else if (activeSkin === 'neon') col = `hsl(${(nowMs * 0.2 + i * 12) % 360}, 95%, 60%)`;
+        skinParticles.push({
+          x: p.x + (Math.random() - 0.5) * 6,
+          y: p.y + (Math.random() - 0.5) * 6,
+          vx: (Math.random() - 0.5) * 1.4,
+          vy: activeSkin === 'fire' ? -1.4 - Math.random() * 1.6 : (Math.random() - 0.5) * 1.4,
+          r: 2 + Math.random() * 2.5,
+          color: col,
+          life: 0.75,
+        });
+      }
+    }
+  }
+
+  ctx.save();
+  ctx.lineCap = 'round';
+  ctx.lineJoin = 'round';
+
+  // Outer Halo / Aura pass
+  let haloColor = '#fff';
+  if (activeSkin === 'fire') { haloColor = 'rgba(255, 87, 34, 0.85)'; ctx.shadowColor = '#ff3d00'; ctx.shadowBlur = 16; }
+  else if (activeSkin === 'lightning') { haloColor = '#2979ff'; ctx.shadowColor = '#00e5ff'; ctx.shadowBlur = 18; }
+  else if (activeSkin === 'ottoman') { haloColor = '#ffd54f'; ctx.shadowColor = '#ffab00'; ctx.shadowBlur = 12; }
+  else if (activeSkin === 'neon') { haloColor = `hsl(${(nowMs * 0.18) % 360}, 100%, 60%)`; ctx.shadowColor = haloColor; ctx.shadowBlur = 18; }
+
+  ctx.strokeStyle = haloColor;
+  ctx.beginPath();
+  ctx.moveTo(whip[0].x, whip[0].y);
+  for (let i = 0; i < whip.length - 1; i++) {
+    const { cp1x, cp1y, cp2x, cp2y, x2, y2 } = whipSegmentBezier(whip, i);
+    ctx.bezierCurveTo(cp1x, cp1y, cp2x, cp2y, x2, y2);
+  }
+  ctx.lineWidth = P.lineWidthTip + P.outlineWidth * 2;
+  ctx.stroke();
+
+  const thickLinks = Math.min(P.handleThickSegments, whip.length - 1);
+  if (thickLinks > 0 && P.handleExtraWidth > 0) {
+    ctx.beginPath();
+    ctx.moveTo(whip[0].x, whip[0].y);
+    for (let i = 0; i < thickLinks; i++) {
+      const { cp1x, cp1y, cp2x, cp2y, x2, y2 } = whipSegmentBezier(whip, i);
+      ctx.bezierCurveTo(cp1x, cp1y, cp2x, cp2y, x2, y2);
+    }
+    ctx.lineWidth = P.lineWidthHandle + P.handleExtraWidth + P.outlineWidth * 2;
+    ctx.stroke();
+  }
+
+  ctx.shadowBlur = 0;
+
+  // Inner Core pass per segment
+  for (let i = 0; i < whip.length - 1; i++) {
+    const t = i / Math.max(1, whip.length - 2);
+    const extra = i < P.handleThickSegments ? P.handleExtraWidth : 0;
+    ctx.lineWidth = lerp(P.lineWidthHandle, P.lineWidthTip, t) + extra;
+
+    if (activeSkin === 'classic') {
+      ctx.strokeStyle = '#111';
+    } else if (activeSkin === 'fire') {
+      ctx.strokeStyle = i < 2 ? '#3e2723' : `hsl(${lerp(8, 52, t)}, 100%, ${lerp(42, 68, t)}%)`;
+    } else if (activeSkin === 'lightning') {
+      ctx.strokeStyle = i < 2 ? '#1a237e' : '#e0f7fa';
+    } else if (activeSkin === 'ottoman') {
+      ctx.strokeStyle = i < 2 ? '#4e342e' : '#b80614';
+    } else if (activeSkin === 'neon') {
+      ctx.strokeStyle = '#ffffff';
+    }
+
+    const { cp1x, cp1y, cp2x, cp2y, x2, y2 } = whipSegmentBezier(whip, i);
+    ctx.beginPath();
+    ctx.moveTo(whip[i].x, whip[i].y);
+    ctx.bezierCurveTo(cp1x, cp1y, cp2x, cp2y, x2, y2);
+    ctx.stroke();
+  }
+
+  // Crackling electric arcs along whip for lightning skin
+  if (activeSkin === 'lightning') {
+    ctx.strokeStyle = '#80d8ff';
+    ctx.lineWidth = 1.6;
+    ctx.beginPath();
+    ctx.moveTo(whip[1].x, whip[1].y);
+    for (let i = 2; i < whip.length; i += 2) {
+      const jit = (Math.random() - 0.5) * 18;
+      ctx.lineTo(whip[i].x + jit, whip[i].y - jit);
+    }
+    ctx.stroke();
+  }
+
+  ctx.restore();
+}
+
+// ── Rendering ───────────────────────────────────────────────────────────────
+function draw() {
+  ctx.clearRect(0, 0, W, H);
+
+  // Near-invisible fill only while whip is active so mouse events are captured
+  if (whip) {
+    ctx.fillStyle = `rgba(0,0,0,${P.bgAlpha})`;
+    ctx.fillRect(0, 0, W, H);
+  }
+
+  updateAndDrawIntro();
+  updateAndDrawRaid();
+  updateAndDrawNazar();
+  updateAndDrawCornerTimer();
+  updateAndDrawWhipGame();
+  updateAndDrawSkinEffects();
+  drawSkinnedWhip();
+}
+
+// ── Main loop ───────────────────────────────────────────────────────────────
+function loop() {
+  update();
+  draw();
+  requestAnimationFrame(loop);
+}
+loop();
+
+// ── IPC from main process ───────────────────────────────────────────────────
+window.bridge.onSpawnWhip(() => {
+  whip = spawnWhip(mouseX || W / 2, mouseY || H / 2);
+  dropping = false;
+  prevMouseX = mouseX;
+  prevMouseY = mouseY;
+  handleAngle = P.baseTargetAngle;
+  handleAngVel = 0;
+});
+
+window.bridge.onDropWhip(() => {
+  if (whip && !dropping) dropping = true;
+});
+
+window.bridge.onSettings(s => {
+  if (!s) return;
+  if (typeof s.sound === 'boolean') soundEnabled = s.sound;
+  if (typeof s.volume === 'number') soundVolume = Math.max(0, Math.min(1, s.volume / 100));
+  if (typeof s.sensitivity === 'number') P.crackSpeed = s.sensitivity;
+  if (typeof s.cooldownMs === 'number') P.crackCooldownMs = s.cooldownMs;
+  if (typeof s.skin === 'string') whipSkin = s.skin;
+  if (typeof s.customSoundUrl === 'string') customSoundUrl = s.customSoundUrl;
+  if (typeof s.highScore === 'number') configHighScore = s.highScore;
+});
+
+window.bridge.onPlayUrlIntro(payload => {
+  if (payload && payload.url) startUrlIntro(payload);
+});
+
+window.bridge.onPlayJanissaryRaid(payload => {
+  startJanissaryRaid(payload || {});
+});
+
+window.bridge.onPlayNazarShield(payload => {
+  startNazarShield(payload || {});
+});
+
+window.bridge.onToggleCornerTimer(payload => {
+  toggleCornerTimer(payload || {});
+});
+
+window.bridge.onStartWhipGame(() => {
+  startWhipGame();
+});
+
+window.bridge.onStopWhipGame(() => {
+  stopWhipGame();
+});
+
+</script>
+</body>
+</html>

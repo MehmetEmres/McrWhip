@@ -1,0 +1,807 @@
+<!DOCTYPE html>
+<html lang="tr">
+<head>
+<meta charset="UTF-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; img-src 'self' data:; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'">
+<title>McrWhip Ayarları</title>
+<style>
+  :root {
+    --bg: #13151a; --card: #1c1f27; --card2: #242833; --line: #313746;
+    --text: #ebedf3; --muted: #9aa2b4; --accent: #e30a17; --accent2: #ff3b47;
+    --gold: #f5c26b; --ok: #2ecc71; --warn: #f1c40f; --cyan: #40c4ff;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; background: var(--bg); color: var(--text);
+    font: 14px/1.45 "Segoe UI", system-ui, -apple-system, sans-serif;
+  }
+  header {
+    position: sticky; top: 0; z-index: 10;
+    display: flex; align-items: center; gap: 12px;
+    padding: 13px 22px; background: rgba(16, 18, 24, 0.96);
+    border-bottom: 1px solid var(--line); backdrop-filter: blur(8px);
+  }
+  header h1 { margin: 0; font-size: 18px; font-weight: 700; }
+  header .logo { width: 36px; height: 36px; border-radius: 8px; object-fit: contain; flex: none; }
+  header .spacer { flex: 1; }
+  #dirty { color: var(--warn); font-size: 12.5px; font-weight: 600; display: none; }
+  main { padding: 18px 22px 44px; max-width: 980px; margin: 0 auto; }
+  section {
+    background: var(--card); border: 1px solid var(--line); border-radius: 12px;
+    padding: 16px 18px; margin-bottom: 18px;
+  }
+  section h2 { margin: 0 0 4px; font-size: 15.5px; display: flex; align-items: center; gap: 8px; }
+  section p.hint { margin: 0 0 14px; color: var(--muted); font-size: 12.5px; }
+  .grid { display: grid; grid-template-columns: 1fr 1fr; gap: 12px 20px; }
+  label.field { display: flex; flex-direction: column; gap: 5px; font-size: 12.5px; color: var(--muted); }
+  label.check { display: flex; align-items: center; gap: 8px; cursor: pointer; user-select: none; color: var(--text); }
+  input[type=text], input[type=number], select {
+    background: var(--card2); color: var(--text); border: 1px solid var(--line);
+    border-radius: 6px; padding: 7px 9px; font: inherit; outline: none; width: 100%;
+  }
+  input[type=text]:focus, input[type=number]:focus, select:focus { border-color: var(--accent2); }
+  input[type=checkbox] { width: 16px; height: 16px; accent-color: var(--accent); cursor: pointer; }
+  input[type=range] { width: 100%; accent-color: var(--accent); }
+  .rangeval { color: var(--text); font-weight: 600; }
+  button {
+    background: var(--card2); color: var(--text); border: 1px solid var(--line);
+    border-radius: 7px; padding: 7px 13px; font: inherit; cursor: pointer; transition: border-color .15s, background .15s;
+  }
+  button:hover { border-color: var(--muted); }
+  button.primary { background: var(--accent); border-color: var(--accent); color: #fff; font-weight: 600; }
+  button.primary:hover { background: var(--accent2); }
+  button.icon { padding: 5px 9px; }
+
+  /* ── Rütbe & İstatistik Kartı ── */
+  .rank-top { display: flex; align-items: center; gap: 16px; margin-bottom: 14px; flex-wrap: wrap; }
+  .rank-badge {
+    background: linear-gradient(135deg, #7f0610, #c90a19);
+    border: 1.5px solid var(--gold); border-radius: 10px;
+    padding: 10px 16px; min-width: 220px;
+  }
+  .rank-badge .r-sub { font-size: 11px; color: var(--gold); text-transform: uppercase; letter-spacing: .6px; font-weight: 700; }
+  .rank-badge .r-title { font-size: 19px; font-weight: 800; color: #fff; margin-top: 2px; }
+  .rank-prog-wrap { flex: 1; min-width: 220px; }
+  .rank-prog-bar { height: 9px; background: var(--card2); border-radius: 6px; overflow: hidden; border: 1px solid var(--line); margin-top: 6px; }
+  .rank-prog-fill { height: 100%; background: linear-gradient(90deg, var(--accent), var(--gold)); width: 0%; transition: width .35s; }
+  .stat-boxes { display: grid; grid-template-columns: repeat(5, 1fr); gap: 10px; }
+  .stat-box {
+    background: var(--card2); border: 1px solid var(--line); border-radius: 9px;
+    padding: 9px 11px; text-align: center;
+  }
+  .stat-box .sv { font-size: 19px; font-weight: 800; color: #fff; }
+  .stat-box .sl { font-size: 11.5px; color: var(--muted); margin-top: 2px; }
+
+  /* ── Kırbaç Görünümleri (Skin Seçici) ── */
+  .skins { display: grid; grid-template-columns: repeat(5, 1fr); gap: 9px; margin: 10px 0 16px; }
+  .skin-card {
+    background: var(--card2); border: 1.5px solid var(--line); border-radius: 9px;
+    padding: 9px 8px; text-align: center; cursor: pointer; user-select: none; transition: all .15s;
+  }
+  .skin-card:hover { border-color: var(--muted); }
+  .skin-card.active { border-color: var(--gold); background: rgba(227, 10, 23, 0.14); box-shadow: 0 0 0 1px var(--gold) inset; }
+  .skin-card .sk-ico { font-size: 21px; display: block; margin-bottom: 3px; }
+  .skin-card .sk-name { font-size: 12px; font-weight: 700; color: var(--text); }
+  .skin-card .sk-desc { font-size: 10.5px; color: var(--muted); margin-top: 2px; }
+
+  .phrases { display: flex; flex-direction: column; gap: 8px; margin-bottom: 10px; }
+  .phrase-row { display: flex; gap: 8px; }
+  .chips { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
+  .chip { font-size: 12px; padding: 3px 9px; border-radius: 20px; background: var(--card2); border: 1px dashed var(--line); cursor: pointer; }
+  .chip:hover { border-color: var(--accent2); }
+
+  /* ── Kısayol Tablosu & Tuş Kaydedici ── */
+  table { width: 100%; border-collapse: collapse; }
+  th { text-align: left; font-weight: 500; color: var(--muted); font-size: 12px; padding: 0 6px 8px; }
+  td { padding: 6px 6px; border-top: 1px solid var(--line); vertical-align: middle; }
+  td.c { text-align: center; width: 44px; }
+  td.keycell { width: 112px; }
+  .keybtn {
+    width: 100%; font-family: Consolas, monospace; font-weight: 700; font-size: 12.5px;
+    padding: 6px 8px; text-align: center; background: #161922; border: 1px solid var(--line);
+    border-radius: 6px; color: var(--gold); cursor: pointer;
+  }
+  .keybtn:hover { border-color: var(--gold); }
+  .keybtn.recording { background: var(--accent); color: #fff; border-color: #fff; animation: pulse .8s infinite alternate; }
+  @keyframes pulse { from { opacity: 1; } to { opacity: .65; } }
+  td.st { width: 104px; font-size: 12px; }
+  .badge { padding: 2px 8px; border-radius: 10px; font-size: 11.5px; white-space: nowrap; }
+  .badge.ok { background: rgba(46,204,113,.15); color: var(--ok); }
+  .badge.busy { background: rgba(241,196,15,.15); color: var(--warn); }
+  .badge.off { background: rgba(154,161,178,.12); color: var(--muted); }
+  tr.disabled input[type=text], tr.disabled input[type=number], tr.disabled select { opacity: .45; }
+  .row { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+  .sound-bar {
+    display: flex; align-items: center; gap: 8px; background: var(--card2);
+    border: 1px solid var(--line); border-radius: 8px; padding: 8px 11px; margin-top: 12px;
+  }
+  .sound-bar .s-path { flex: 1; font-size: 12px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  #toast {
+    position: fixed; bottom: 18px; left: 50%; transform: translateX(-50%) translateY(80px);
+    background: #0f1115; border: 1px solid var(--line); padding: 10px 18px; border-radius: 8px;
+    transition: transform .25s; z-index: 20;
+  }
+  #toast.show { transform: translateX(-50%) translateY(0); }
+  .footer { color: var(--muted); font-size: 11.5px; text-align: center; word-break: break-all; }
+</style>
+</head>
+<body>
+<header>
+  <img class="logo" src="icon/logo.png" alt="McrWhip">
+  <h1>McrWhip Kontrol Paneli</h1>
+  <span id="dirty"></span>
+  <div class="spacer"></div>
+  <label class="check" style="font-size:12.5px;margin-right:6px" title="Bilgisayar açıldığında McrWhip sağ altta otomatik başlar">
+    <input type="checkbox" id="chkStartup"> 🚀 Windows ile başlat
+  </label>
+  <button id="btnReset">Varsayılan</button>
+  <button id="btnSave" class="primary">Kaydet (Ctrl+S)</button>
+</header>
+
+<main>
+  <!-- ── RÜTBE & İSTATİSTİKLER ──────────────────────────────── -->
+  <section>
+    <div class="rank-top">
+      <div class="rank-badge">
+        <div class="r-sub">Mevcut Rütben</div>
+        <div class="r-title" id="rankTitle">🌱 Çırak</div>
+      </div>
+      <div class="rank-prog-wrap">
+        <div style="display:flex;justify-content:space-between;font-size:12.5px">
+          <span id="rankNextHint" style="color:var(--muted)">Sonraki rütbe: Kalfa</span>
+          <span id="rankXP" style="font-weight:700;color:var(--gold)">0 XP</span>
+        </div>
+        <div class="rank-prog-bar"><div class="rank-prog-fill" id="rankFill"></div></div>
+      </div>
+    </div>
+    <div class="stat-boxes">
+      <div class="stat-box"><div class="sv" id="stCracks">0</div><div class="sl">🪢 Kırbaç Şaklaması</div></div>
+      <div class="stat-box"><div class="sv" id="stKills">0</div><div class="sl">👾 Avlanan Düşman</div></div>
+      <div class="stat-box"><div class="sv" id="stBosses">0</div><div class="sl">🐉 Yıkılan Boss</div></div>
+      <div class="stat-box"><div class="sv" id="stHigh">0</div><div class="sl">🏆 Oyun Rekoru</div></div>
+      <div class="stat-box"><div class="sv" id="stShows">0</div><div class="sl">⚔️ Baskın & Nazar</div></div>
+    </div>
+  </section>
+
+  <!-- ── KIRBAÇ VE GÖRÜNÜM ──────────────────────────────────── -->
+  <section>
+    <h2>🪢 Kırbaç Görünümü, Ses ve Metinler</h2>
+    <p class="hint">Kırbacın görsel efektini seç; şaklattığında aktif pencereye aşağıdaki yazılardan biri gönderilir.</p>
+
+    <div class="skins" id="skinGrid"></div>
+
+    <div class="phrases" id="phrases"></div>
+    <div class="row">
+      <button id="btnAddPhrase">+ Yazı ekle</button>
+      <span style="color:var(--muted);font-size:12px">Hızlı ekle:</span>
+    </div>
+    <div class="chips" id="chips"></div>
+
+    <div class="sound-bar">
+      <span style="font-size:13px;font-weight:600">🔊 Şaklama Sesi:</span>
+      <span class="s-path" id="customSoundLabel">Varsayılan Kırbaç Sesleri (5 adet rastgele)</span>
+      <button id="btnPickSound">📂 Özel .mp3/.wav Seç</button>
+      <button id="btnClearSound" style="display:none">✕ Sıfırla</button>
+    </div>
+
+    <div class="grid" style="margin-top:16px">
+      <label class="field">Hangi yazı seçilsin?
+        <select id="whipOrder">
+          <option value="random">Rastgele</option>
+          <option value="sequential">Sırayla</option>
+        </select>
+      </label>
+      <label class="field">Yazmadan önce
+        <select id="whipInterrupt">
+          <option value="ctrlc">Ctrl+C gönder (durdur)</option>
+          <option value="esc">Esc gönder (Claude Code'da durdurur)</option>
+          <option value="none">Hiçbir şey gönderme</option>
+        </select>
+      </label>
+      <label class="field">Şaklama eşiği: <span class="rangeval" id="sensVal"></span>
+        <input type="range" id="whipSens" min="120" max="800" step="10">
+        <span style="font-size:11px">Düşük = hafif sallamada şaklar · Yüksek = sert vurmak gerekir</span>
+      </label>
+      <label class="field">İki şaklama arası bekleme: <span class="rangeval" id="cdVal"></span>
+        <input type="range" id="whipCooldown" min="0" max="3000" step="50">
+      </label>
+      <label class="field">Ses seviyesi: <span class="rangeval" id="volVal"></span>
+        <input type="range" id="whipVolume" min="0" max="100" step="5">
+      </label>
+      <div style="display:flex;flex-direction:column;gap:10px;justify-content:center">
+        <label class="check"><input type="checkbox" id="whipEnter"> Yazdıktan sonra Enter'a bas</label>
+        <label class="check"><input type="checkbox" id="whipSound"> Ses efektlerini çal</label>
+      </div>
+    </div>
+  </section>
+
+  <!-- ── KISAYOLLAR VE ŞOVLAR ────────────────────────────────── -->
+  <section>
+    <h2>⌨️ Kısayollar & Masaüstü Şovları (F1–F12 veya Özel Tuş)</h2>
+    <p class="hint">
+      <b>Tuş</b> sütunundaki düğmeye tıklayıp klavyeden istediğin tuşa veya kombinasyona (örn. <code>F12</code>, <code>Alt+1</code>, <code>Ctrl+Q</code>) basarak tuşu değiştirebilirsin. Tüm değişiklikler otomatik kaydedilir!
+    </p>
+    <div class="row" style="margin-bottom:12px">
+      <label class="check"><input type="checkbox" id="scEnabled"> <b>Kısayolları kullan</b></label>
+      <button id="btnAddShortcut">+ Yeni Kısayol Satırı</button>
+      <div style="flex:1"></div>
+      <button id="btnTestGame" class="primary" title="Boss ve Power-up'lı kırbaç oyunu (Sağ tıkla kapanır)">🎯 Kırbaç Oyunu</button>
+      <button id="btnTestRaid" title="Yeniçerileri masaüstüne sal!">⚔️ Yeniçeri</button>
+      <button id="btnTestNazar" title="Nazar boncuğu kır!">🧿 Nazar</button>
+      <button id="btnTestTea" title="İnce belli çay + simit sayacı">🍵 Çay</button>
+      <button id="btnTestPomo" title="25 dk Fetih odak sayacı">🦅 Fetih</button>
+      <button id="btnTestDuman" title="Duman - Gurbet sahne şovu">🎸 Duman</button>
+    </div>
+    <table>
+      <thead>
+        <tr>
+          <th>Açık</th>
+          <th>Tuş (Tıkla Ata)</th>
+          <th style="width:180px">Tür / Mod</th>
+          <th>Ayar / İçerik</th>
+          <th style="width:142px">Seçenek / Test</th>
+          <th>Durum</th>
+          <th style="width:34px"></th>
+        </tr>
+      </thead>
+      <tbody id="scBody"></tbody>
+    </table>
+  </section>
+
+  <div class="footer" id="footer"></div>
+</main>
+
+<div id="toast"></div>
+
+<script>
+const $ = id => document.getElementById(id);
+const SUGGEST = ['Devam et', 'Devam', 'Hızlı', 'Hızlı ol', 'Hadi', 'Bitir şunu', 'Aynen devam', 'Durma devam et', 'Hatayı bul ve düzelt', 'Test et'];
+const SKINS = [
+  { id: 'classic', ico: '🪢', name: 'Klasik Deri', desc: 'Beyaz haleli siyah kırbaç' },
+  { id: 'fire', ico: '🔥', name: 'Alevli Kırbaç', desc: 'Ateş ve kor parçacıklı' },
+  { id: 'lightning', ico: '⚡', name: 'Yıldırım', desc: 'Elektrik arkı + şimşek' },
+  { id: 'ottoman', ico: '🌙', name: 'Altın Sırma', desc: 'Al kırmızı & altın iz' },
+  { id: 'neon', ico: '🌈', name: 'Cyber Neon', desc: 'Renk değiştiren lazer' },
+];
+const URL_PRESETS = [
+  { name: '🔍 Google', url: 'https://www.google.com', label: 'GOOGLE', action: 'url_instant' },
+  { name: '▶️ YouTube', url: 'https://www.youtube.com', label: 'YOUTUBE', action: 'url_instant' },
+  { name: '🎸 Duman - Gurbet', url: 'https://www.youtube.com/watch?v=iwoDBsaQWrQ', label: 'DUMAN — GURBET', action: 'url' },
+  { name: '🎵 YT Music', url: 'https://music.youtube.com', label: 'YOUTUBE MUSIC', action: 'url_instant' },
+  { name: '💬 ChatGPT', url: 'https://chatgpt.com', label: 'CHATGPT', action: 'url_instant' },
+];
+const RANKS = [
+  { min: 0, title: '🌱 Çırak (Acemi)' },
+  { min: 30, title: '🔨 Kalfa' },
+  { min: 100, title: '🪢 Kırbaç Ustası' },
+  { min: 250, title: '⚔️ Yeniçeri Serdarı' },
+  { min: 600, title: '📜 Sadrazam' },
+  { min: 1500, title: '👑 Cihan Padişahı' },
+];
+
+let cfg = null, defaults = null, status = {}, dirty = false, autoSaveTimer = null;
+let recordingRowIdx = -1;
+
+function toast(msg) {
+  const t = $('toast'); t.textContent = msg; t.classList.add('show');
+  clearTimeout(t._h); t._h = setTimeout(() => t.classList.remove('show'), 2300);
+}
+
+// ── Rütbe Hesaplama ─────────────────────────────────────────────
+function renderStats(st) {
+  if (!st) return;
+  $('stCracks').textContent = st.totalCracks || 0;
+  $('stKills').textContent = st.enemiesSlain || 0;
+  $('stBosses').textContent = st.bossesSlain || 0;
+  $('stHigh').textContent = st.highScore || 0;
+  $('stShows').textContent = (st.raidsLaunched || 0) + (st.nazarsBroken || 0);
+
+  const xp = (st.totalCracks || 0) * 2
+    + (st.enemiesSlain || 0)
+    + (st.bossesSlain || 0) * 15
+    + ((st.raidsLaunched || 0) + (st.nazarsBroken || 0)) * 3;
+  $('rankXP').textContent = xp + ' XP';
+
+  let cur = RANKS[0], next = null;
+  for (let i = 0; i < RANKS.length; i++) {
+    if (xp >= RANKS[i].min) { cur = RANKS[i]; next = RANKS[i + 1] || null; }
+  }
+  $('rankTitle').textContent = cur.title;
+  if (next) {
+    const pct = Math.min(100, Math.round(((xp - cur.min) / (next.min - cur.min)) * 100));
+    $('rankNextHint').textContent = `Sonraki rütbe: ${next.title} (${next.min - xp} XP kaldı)`;
+    $('rankFill').style.width = pct + '%';
+  } else {
+    $('rankNextHint').textContent = 'En yüksek rütbeye ulaştın Hünkarım!';
+    $('rankFill').style.width = '100%';
+  }
+}
+
+// ── Otomatik Kayıt ──────────────────────────────────────────────
+function refreshStatusBadges() {
+  const cells = document.querySelectorAll('#scBody td.st');
+  cfg.shortcuts.forEach((sc, idx) => {
+    if (cells[idx]) cells[idx].innerHTML = badge(sc);
+  });
+}
+
+async function autoSave() {
+  try {
+    const res = await window.settingsApi.saveConfig(cfg);
+    status = res.status || {};
+    dirty = false;
+    $('dirty').textContent = '✓ Otomatik kaydedildi';
+    $('dirty').style.color = 'var(--ok)';
+    $('dirty').style.display = 'inline';
+    refreshStatusBadges();
+  } catch {}
+}
+
+function setDirty(v) {
+  dirty = v;
+  clearTimeout(autoSaveTimer);
+  if (v) {
+    $('dirty').textContent = '● Kaydediliyor…';
+    $('dirty').style.color = 'var(--warn)';
+    $('dirty').style.display = 'inline';
+    autoSaveTimer = setTimeout(autoSave, 380);
+  } else {
+    $('dirty').style.display = 'none';
+  }
+}
+
+// ── Kırbaç Görünümleri & Özel Ses ───────────────────────────────
+function renderSkins() {
+  const box = $('skinGrid'); box.innerHTML = '';
+  const cur = cfg.whip.skin || 'classic';
+  SKINS.forEach(sk => {
+    const card = document.createElement('div');
+    card.className = 'skin-card' + (cur === sk.id ? ' active' : '');
+    card.innerHTML = `<span class="sk-ico">${sk.ico}</span><div class="sk-name">${sk.name}</div><div class="sk-desc">${sk.desc}</div>`;
+    card.onclick = () => {
+      cfg.whip.skin = sk.id;
+      renderSkins();
+      setDirty(true);
+    };
+    box.append(card);
+  });
+}
+
+function renderSoundBar() {
+  const p = cfg.whip.customSoundPath || '';
+  if (p) {
+    const base = p.split(/[\\/]/).pop();
+    $('customSoundLabel').textContent = '🎵 ' + base + ' (' + p + ')';
+    $('customSoundLabel').style.color = 'var(--gold)';
+    $('btnClearSound').style.display = 'inline-block';
+  } else {
+    $('customSoundLabel').textContent = 'Varsayılan Kırbaç Sesleri (5 adet rastgele)';
+    $('customSoundLabel').style.color = 'var(--muted)';
+    $('btnClearSound').style.display = 'none';
+  }
+}
+
+// ── Kırbaç Yazıları ─────────────────────────────────────────────
+function renderPhrases() {
+  const box = $('phrases'); box.innerHTML = '';
+  cfg.whip.phrases.forEach((p, i) => {
+    const row = document.createElement('div'); row.className = 'phrase-row';
+    const inp = document.createElement('input'); inp.type = 'text'; inp.value = p; inp.placeholder = 'Örn: Devam et';
+    inp.addEventListener('input', () => { cfg.whip.phrases[i] = inp.value; setDirty(true); });
+    const up = document.createElement('button'); up.className = 'icon'; up.textContent = '↑';
+    up.disabled = i === 0;
+    up.onclick = () => { const a = cfg.whip.phrases; [a[i - 1], a[i]] = [a[i], a[i - 1]]; renderPhrases(); setDirty(true); };
+    const del = document.createElement('button'); del.className = 'icon'; del.textContent = '✕';
+    del.onclick = () => { cfg.whip.phrases.splice(i, 1); renderPhrases(); setDirty(true); };
+    row.append(inp, up, del); box.append(row);
+  });
+  if (!cfg.whip.phrases.length) {
+    const e = document.createElement('div'); e.style.color = 'var(--warn)'; e.style.fontSize = '12.5px';
+    e.textContent = 'Hiç yazı yok — boş kalırsa "Devam et" yazılır.'; box.append(e);
+  }
+}
+function renderChips() {
+  const box = $('chips'); box.innerHTML = '';
+  SUGGEST.forEach(s => {
+    const c = document.createElement('span'); c.className = 'chip'; c.textContent = '+ ' + s;
+    c.onclick = () => { cfg.whip.phrases.push(s); renderPhrases(); setDirty(true); };
+    box.append(c);
+  });
+}
+
+// ── Tuş Kombinasyonu Yakalayıcı (Electron Accelerator) ──────────
+function eventToAccelerator(e) {
+  const ignore = ['Control', 'Shift', 'Alt', 'Meta', 'OS'];
+  if (ignore.includes(e.key)) return null;
+  const parts = [];
+  if (e.ctrlKey || e.metaKey) parts.push('CommandOrControl');
+  if (e.altKey) parts.push('Alt');
+  if (e.shiftKey) parts.push('Shift');
+
+  let k = e.key;
+  if (/^F\d{1,2}$/i.test(k)) k = k.toUpperCase();
+  else if (k === ' ') k = 'Space';
+  else if (k === 'ArrowUp') k = 'Up';
+  else if (k === 'ArrowDown') k = 'Down';
+  else if (k === 'ArrowLeft') k = 'Left';
+  else if (k === 'ArrowRight') k = 'Right';
+  else if (k.length === 1) k = k.toUpperCase();
+
+  parts.push(k);
+  return parts.join('+');
+}
+
+function stopKeyRecording() {
+  if (recordingRowIdx !== -1) {
+    recordingRowIdx = -1;
+    window.settingsApi.setKeyCapture(false);
+    renderShortcuts();
+  }
+}
+
+document.addEventListener('keydown', e => {
+  if (recordingRowIdx !== -1) {
+    e.preventDefault();
+    e.stopPropagation();
+    if (e.key === 'Escape') {
+      stopKeyRecording();
+      return;
+    }
+    const acc = eventToAccelerator(e);
+    if (!acc) return;
+    cfg.shortcuts[recordingRowIdx].key = acc;
+    cfg.shortcuts[recordingRowIdx].enabled = true;
+    recordingRowIdx = -1;
+    window.settingsApi.setKeyCapture(false);
+    setDirty(true);
+    renderShortcuts();
+    toast(`Tuş atandı: ${acc}`);
+    return;
+  }
+  if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') {
+    e.preventDefault();
+    save();
+  }
+}, true);
+
+// ── Kısayol Tablosu ─────────────────────────────────────────────
+function isUrlMode(action) {
+  return action === 'url' || action === 'url_instant';
+}
+function isScReady(sc) {
+  if (!cfg.shortcutsEnabled || !sc.enabled || !String(sc.key || '').trim()) return false;
+  if (['janissary', 'whip_game', 'nazar', 'tea_break', 'pomodoro'].includes(sc.action)) return true;
+  return isUrlMode(sc.action) ? !!String(sc.url || '').trim() : !!String(sc.text || '').trim();
+}
+function badge(sc) {
+  if (!isScReady(sc)) return '<span class="badge off">Kapalı</span>';
+  const st = status[sc.id];
+  if (st === 'ok') return '<span class="badge ok">✓ Aktif</span>';
+  if (st === 'busy') return '<span class="badge busy" title="Başka bir uygulama bu tuşu kullanıyor">⚠ Meşgul</span>';
+  return '<span class="badge off">Kaydediliyor…</span>';
+}
+
+function renderShortcuts() {
+  $('scEnabled').checked = cfg.shortcutsEnabled;
+  const body = $('scBody'); body.innerHTML = '';
+  cfg.shortcuts.forEach((sc, idx) => {
+    if (!sc.action) sc.action = 'text';
+    if (!sc.id) sc.id = 'slot_' + Date.now() + '_' + idx;
+    const tr = document.createElement('tr');
+    if (!sc.enabled || !cfg.shortcutsEnabled) tr.className = 'disabled';
+
+    const tdEn = document.createElement('td'); tdEn.className = 'c';
+    const en = document.createElement('input'); en.type = 'checkbox'; en.checked = sc.enabled;
+    en.onchange = () => { sc.enabled = en.checked; setDirty(true); renderShortcuts(); };
+    tdEn.append(en);
+
+    // Tıklayıp klavyeden tuş atama butonu
+    const tdKey = document.createElement('td'); tdKey.className = 'keycell';
+    const keyBtn = document.createElement('button');
+    const isRec = recordingRowIdx === idx;
+    keyBtn.className = 'keybtn' + (isRec ? ' recording' : '');
+    keyBtn.textContent = isRec ? 'Tuşa bas…' : (sc.key || 'Atanmadı');
+    keyBtn.title = 'Değiştirmek için tıkla ve klavyeden bir tuşa / kombinasyona bas (İptal: Esc)';
+    keyBtn.onclick = () => {
+      if (recordingRowIdx === idx) {
+        stopKeyRecording();
+      } else {
+        recordingRowIdx = idx;
+        window.settingsApi.setKeyCapture(true);
+        renderShortcuts();
+      }
+    };
+    tdKey.append(keyBtn);
+
+    const tdMode = document.createElement('td');
+    const modeSel = document.createElement('select');
+    [
+      ['text', '⌨️ Metin yaz'],
+      ['whip_game', '🎯 Kırbaç Oyunu'],
+      ['janissary', '⚔️ Yeniçeri Baskını'],
+      ['nazar', '🧿 Nazar Kalkanı'],
+      ['tea_break', '🍵 Çay Molası'],
+      ['pomodoro', '🦅 Fetih Sayacı'],
+      ['url_instant', '🌐 Site Aç (Anında)'],
+      ['url', '🎬 Animasyonlu Aç'],
+    ].forEach(([v, l]) => {
+      const o = document.createElement('option'); o.value = v; o.textContent = l; modeSel.append(o);
+    });
+    modeSel.value = sc.action;
+    modeSel.onchange = () => {
+      sc.action = modeSel.value;
+      sc.enabled = true;
+      if (sc.action === 'janissary') sc.label = sc.label || 'YENİÇERİLER MASAÜSTÜNÜ BASTI!';
+      else if (sc.action === 'nazar') { sc.label = sc.label || 'NAZAR KALKANI'; if (!sc.text) sc.text = 'Hatayı bul ve düzelt'; }
+      else if (sc.action === 'tea_break') { sc.label = 'ÇAY MOLASI'; sc.minutes = sc.minutes || 5; }
+      else if (sc.action === 'pomodoro') { sc.label = 'FETİH ODAK SAYACI'; sc.minutes = sc.minutes || 25; }
+      else if (isUrlMode(sc.action) && !sc.url) {
+        sc.url = sc.action === 'url' ? 'https://www.youtube.com/watch?v=iwoDBsaQWrQ' : 'https://www.youtube.com';
+        sc.label = sc.action === 'url' ? 'DUMAN — GURBET' : 'YouTube';
+      }
+      setDirty(true);
+      renderShortcuts();
+    };
+    tdMode.append(modeSel);
+
+    const tdContent = document.createElement('td');
+    const tdOpt = document.createElement('td');
+    const tdSt = document.createElement('td'); tdSt.className = 'st'; tdSt.innerHTML = badge(sc);
+
+    if (sc.action === 'whip_game') {
+      const info = document.createElement('div');
+      info.style.cssText = 'color:var(--muted);font-size:12px;padding:3px 2px';
+      info.innerHTML = '🐉 Boss Savaşları + 🧨 Barut Fıçısı + ⚡ Yıldırım — <b>Sağ Tık</b> ile kapanır.';
+      tdContent.append(info);
+
+      const b = document.createElement('button');
+      b.className = 'primary'; b.textContent = '🎯 Oyna!'; b.style.width = '100%';
+      b.onclick = () => window.settingsApi.previewUrlIntro({ action: 'whip_game' });
+      tdOpt.append(b);
+    } else if (sc.action === 'janissary') {
+      const lblInp = document.createElement('input');
+      lblInp.type = 'text'; lblInp.value = sc.label || 'YENİÇERİLER MASAÜSTÜNÜ BASTI!';
+      lblInp.placeholder = 'Ferman başlığı…';
+      lblInp.oninput = () => { sc.label = lblInp.value; setDirty(true); };
+      tdContent.append(lblInp);
+
+      const b = document.createElement('button');
+      b.className = 'primary'; b.textContent = '⚔️ Baskın!'; b.style.width = '100%';
+      b.onclick = () => window.settingsApi.previewUrlIntro({ action: 'janissary', label: sc.label });
+      tdOpt.append(b);
+    } else if (sc.action === 'nazar') {
+      const wrap = document.createElement('div');
+      wrap.style.cssText = 'display:flex;gap:6px';
+      const tx = document.createElement('input');
+      tx.type = 'text'; tx.value = sc.text || '';
+      tx.placeholder = 'Kırılınca yazılacak komut (boşsa sadece şov yapar)…';
+      tx.oninput = () => { sc.text = tx.value; setDirty(true); };
+      wrap.append(tx);
+      tdContent.append(wrap);
+
+      const b = document.createElement('button');
+      b.textContent = '🧿 Nazar Kır'; b.style.width = '100%';
+      b.onclick = () => window.settingsApi.previewUrlIntro({ action: 'nazar', label: sc.label, text: '' });
+      tdOpt.append(b);
+    } else if (sc.action === 'tea_break' || sc.action === 'pomodoro') {
+      const wrap = document.createElement('div');
+      wrap.style.cssText = 'display:flex;align-items:center;gap:8px';
+      const minInp = document.createElement('input');
+      minInp.type = 'number'; minInp.min = '1'; minInp.max = '180';
+      minInp.value = sc.minutes || (sc.action === 'pomodoro' ? 25 : 5);
+      minInp.style.width = '74px';
+      const lblInp = document.createElement('input');
+      lblInp.type = 'text'; lblInp.value = sc.label || (sc.action === 'pomodoro' ? 'FETİH ODAK SAYACI' : 'ÇAY MOLASI');
+      lblInp.style.flex = '1';
+      minInp.oninput = () => { sc.minutes = +minInp.value || 5; setDirty(true); };
+      lblInp.oninput = () => { sc.label = lblInp.value; setDirty(true); };
+      const unit = document.createElement('span');
+      unit.style.cssText = 'font-size:12px;color:var(--muted)'; unit.textContent = 'dk';
+      wrap.append(minInp, unit, lblInp);
+      tdContent.append(wrap);
+
+      const b = document.createElement('button');
+      b.textContent = sc.action === 'tea_break' ? '🍵 Başlat/Dur' : '🦅 Başlat/Dur';
+      b.style.width = '100%';
+      b.onclick = () => window.settingsApi.previewUrlIntro({ action: sc.action, minutes: sc.minutes, label: sc.label });
+      tdOpt.append(b);
+    } else if (isUrlMode(sc.action)) {
+      const col = document.createElement('div');
+      col.style.cssText = 'display:flex;flex-direction:column;gap:5px';
+
+      const wrap = document.createElement('div');
+      wrap.style.cssText = 'display:flex;gap:6px';
+      const urlInp = document.createElement('input');
+      urlInp.type = 'text'; urlInp.value = sc.url || '';
+      urlInp.placeholder = 'youtube.com, google.com veya tam link…';
+      urlInp.style.flex = sc.action === 'url' ? '1.4' : '1';
+
+      const lblInp = document.createElement('input');
+      lblInp.type = 'text'; lblInp.value = sc.label || '';
+      lblInp.placeholder = 'Sahne başlığı';
+      lblInp.style.flex = '1';
+      if (sc.action !== 'url') lblInp.style.display = 'none';
+
+      const onUrlEdit = () => {
+        sc.url = urlInp.value; sc.label = lblInp.value;
+        if (sc.url.trim() && !sc.enabled) { sc.enabled = true; en.checked = true; tr.classList.remove('disabled'); }
+        tdSt.innerHTML = badge(sc);
+        setDirty(true);
+      };
+      urlInp.oninput = onUrlEdit;
+      lblInp.oninput = onUrlEdit;
+      wrap.append(urlInp, lblInp);
+
+      const presetRow = document.createElement('div');
+      presetRow.style.cssText = 'display:flex;flex-wrap:wrap;gap:4px';
+      URL_PRESETS.forEach(pr => {
+        const chip = document.createElement('span');
+        chip.className = 'chip'; chip.style.cssText = 'font-size:11px;padding:2px 7px';
+        chip.textContent = pr.name;
+        chip.onclick = () => {
+          sc.url = pr.url; sc.label = pr.label; sc.action = pr.action; sc.enabled = true;
+          setDirty(true); renderShortcuts();
+        };
+        presetRow.append(chip);
+      });
+      col.append(wrap, presetRow);
+      tdContent.append(col);
+
+      const playBtn = document.createElement('button');
+      playBtn.textContent = sc.action === 'url' ? '🎬 Şovlu Aç' : '🌐 Şimdi Aç';
+      playBtn.style.width = '100%';
+      playBtn.onclick = () => {
+        if (!sc.url || !sc.url.trim()) return toast('Önce bir site / YouTube adresi girin');
+        window.settingsApi.previewUrlIntro({ url: sc.url, label: sc.label || sc.url, instant: sc.action === 'url_instant' });
+      };
+      tdOpt.append(playBtn);
+    } else {
+      const tx = document.createElement('input'); tx.type = 'text'; tx.value = sc.text || ''; tx.placeholder = 'Boş = kapalı';
+      tx.oninput = () => {
+        sc.text = tx.value;
+        if (tx.value.trim() && !sc.enabled) { sc.enabled = true; en.checked = true; tr.classList.remove('disabled'); }
+        tdSt.innerHTML = badge(sc);
+        setDirty(true);
+      };
+      tdContent.append(tx);
+
+      const optWrap = document.createElement('div');
+      optWrap.style.cssText = 'display:flex;align-items:center;gap:8px';
+      const sel = document.createElement('select'); sel.style.flex = '1';
+      [['none', 'Önce: Yok'], ['ctrlc', 'Ctrl+C'], ['esc', 'Esc']].forEach(([v, l]) => {
+        const o = document.createElement('option'); o.value = v; o.textContent = l; sel.append(o);
+      });
+      sel.value = sc.interrupt;
+      sel.onchange = () => { sc.interrupt = sel.value; setDirty(true); };
+
+      const entLbl = document.createElement('label');
+      entLbl.className = 'check'; entLbl.style.fontSize = '12px'; entLbl.title = 'Yazdıktan sonra Enter tuşuna bas';
+      const ent = document.createElement('input'); ent.type = 'checkbox'; ent.checked = sc.pressEnter;
+      ent.onchange = () => { sc.pressEnter = ent.checked; setDirty(true); };
+      entLbl.append(ent, document.createTextNode('↵'));
+      optWrap.append(sel, entLbl);
+      tdOpt.append(optWrap);
+    }
+
+    const tdDel = document.createElement('td');
+    const delBtn = document.createElement('button');
+    delBtn.className = 'icon'; delBtn.textContent = '✕'; delBtn.title = 'Bu satırı kaldır';
+    delBtn.onclick = () => { cfg.shortcuts.splice(idx, 1); setDirty(true); renderShortcuts(); };
+    tdDel.append(delBtn);
+
+    tr.append(tdEn, tdKey, tdMode, tdContent, tdOpt, tdSt, tdDel);
+    body.append(tr);
+  });
+}
+
+// ── Genel ───────────────────────────────────────────────────────
+function renderWhipFields() {
+  const w = cfg.whip;
+  $('chkStartup').checked = !!cfg.launchAtStartup;
+  $('whipOrder').value = w.order;
+  $('whipInterrupt').value = w.interrupt;
+  $('whipEnter').checked = w.pressEnter;
+  $('whipSound').checked = w.sound;
+  $('whipVolume').value = w.volume; $('volVal').textContent = '%' + w.volume;
+  $('whipSens').value = w.sensitivity; $('sensVal').textContent = w.sensitivity;
+  $('whipCooldown').value = w.cooldownMs; $('cdVal').textContent = (w.cooldownMs / 1000).toFixed(2) + ' sn';
+  renderSkins();
+  renderSoundBar();
+}
+
+function renderAll() {
+  renderStats(cfg.stats);
+  renderPhrases();
+  renderWhipFields();
+  renderShortcuts();
+}
+
+function bindWhipFields() {
+  const w = () => cfg.whip;
+  $('chkStartup').onchange = e => { cfg.launchAtStartup = e.target.checked; setDirty(true); };
+  $('whipOrder').onchange = e => { w().order = e.target.value; setDirty(true); };
+  $('whipInterrupt').onchange = e => { w().interrupt = e.target.value; setDirty(true); };
+  $('whipEnter').onchange = e => { w().pressEnter = e.target.checked; setDirty(true); };
+  $('whipSound').onchange = e => { w().sound = e.target.checked; setDirty(true); };
+  $('whipVolume').oninput = e => { w().volume = +e.target.value; $('volVal').textContent = '%' + e.target.value; setDirty(true); };
+  $('whipSens').oninput = e => { w().sensitivity = +e.target.value; $('sensVal').textContent = e.target.value; setDirty(true); };
+  $('whipCooldown').oninput = e => {
+    w().cooldownMs = +e.target.value; $('cdVal').textContent = (e.target.value / 1000).toFixed(2) + ' sn'; setDirty(true);
+  };
+  $('btnPickSound').onclick = async () => {
+    const picked = await window.settingsApi.pickCustomSound();
+    if (picked) {
+      cfg.whip.customSoundPath = picked;
+      renderSoundBar();
+      setDirty(true);
+      toast('Özel ses seçildi ✓');
+    }
+  };
+  $('btnClearSound').onclick = () => {
+    cfg.whip.customSoundPath = '';
+    renderSoundBar();
+    setDirty(true);
+  };
+  $('scEnabled').onchange = e => { cfg.shortcutsEnabled = e.target.checked; setDirty(true); renderShortcuts(); };
+  $('btnAddShortcut').onclick = () => {
+    const nextIdx = cfg.shortcuts.length + 1;
+    cfg.shortcuts.push({
+      id: 'slot_' + Date.now(),
+      key: 'Alt+' + (nextIdx % 10),
+      enabled: false,
+      action: 'text',
+      text: '',
+      url: '',
+      label: '',
+      minutes: 5,
+      interrupt: 'none',
+      pressEnter: true,
+    });
+    renderShortcuts();
+    setDirty(true);
+  };
+  $('btnTestGame').onclick = () => window.settingsApi.previewUrlIntro({ action: 'whip_game' });
+  $('btnTestRaid').onclick = () => window.settingsApi.previewUrlIntro({ action: 'janissary', label: 'YENİÇERİLER MASAÜSTÜNÜ BASTI!' });
+  $('btnTestNazar').onclick = () => window.settingsApi.previewUrlIntro({ action: 'nazar', label: 'NAZAR DEĞDİ — KALKAN KIRILDI!', text: '' });
+  $('btnTestTea').onclick = () => window.settingsApi.previewUrlIntro({ action: 'tea_break', minutes: 5, label: 'ÇAY MOLASI' });
+  $('btnTestPomo').onclick = () => window.settingsApi.previewUrlIntro({ action: 'pomodoro', minutes: 25, label: 'FETİH ODAK SAYACI' });
+  $('btnTestDuman').onclick = () => window.settingsApi.previewUrlIntro({ url: 'https://www.youtube.com/watch?v=iwoDBsaQWrQ', label: 'DUMAN — GURBET' });
+
+  $('btnAddPhrase').onclick = () => {
+    cfg.whip.phrases.push(''); renderPhrases(); setDirty(true);
+    const inputs = $('phrases').querySelectorAll('input'); inputs[inputs.length - 1]?.focus();
+  };
+}
+
+async function save() {
+  clearTimeout(autoSaveTimer);
+  const res = await window.settingsApi.saveConfig(cfg);
+  cfg = res.config; status = res.status || {};
+  renderAll(); setDirty(false);
+  const busy = cfg.shortcuts.filter(s => status[s.id] === 'busy').map(s => s.key);
+  toast(busy.length ? `Kaydedildi ✓ — Meşgul tuş: ${busy.join(', ')}` : 'Kaydedildi ✓');
+}
+
+async function load() {
+  const r = await window.settingsApi.getConfig();
+  cfg = r.config; defaults = r.defaults; status = r.status || {};
+  $('footer').textContent = 'Ayar dosyası: ' + r.configPath;
+  renderAll(); setDirty(false);
+}
+
+$('btnSave').onclick = save;
+$('btnReset').onclick = () => {
+  if (!confirm('Tüm ayarlar varsayılana dönsün mü? (İstatistiklerin korunur)')) return;
+  const keepStats = cfg.stats;
+  cfg = JSON.parse(JSON.stringify(defaults));
+  cfg.stats = keepStats;
+  renderAll(); setDirty(true);
+};
+window.addEventListener('beforeunload', e => { if (dirty) { e.preventDefault(); e.returnValue = ''; } });
+window.settingsApi.onConfigChanged(() => { if (!dirty) load(); });
+window.settingsApi.onStatsUpdated(st => { if (cfg) { cfg.stats = st; renderStats(st); } });
+
+bindWhipFields(); renderChips(); load();
+</script>
+</body>
+</html>

@@ -1,0 +1,56 @@
+{
+  "name": "mcrwhip",
+  "productName": "McrWhip",
+  "version": "1.2.0",
+  "description": "Kırbaçla, kısayolla: Devam et!",
+  "license": "MIT",
+  "main": "main.js",
+  "bin": {
+    "mcrwhip": "bin/mcrwhip.js"
+  },
+  "os": [
+    "darwin",
+    "linux",
+    "win32"
+  ],
+  "engines": {
+    "node": ">=18.0.0"
+  },
+  "keywords": [
+    "electron",
+    "tray",
+    "overlay",
+    "cli",
+    "mcrwhip"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/MehmetEmres/McrWhip.git"
+  },
+  "bugs": {
+    "url": "https://github.com/MehmetEmres/McrWhip/issues"
+  },
+  "homepage": "https://github.com/MehmetEmres/McrWhip#readme",
+  "files": [
+    "main.js",
+    "preload.js",
+    "settings-preload.js",
+    "overlay.html",
+    "settings.html",
+    "sounds",
+    "icon",
+    "bin/mcrwhip.js",
+    "Kurulum.bat",
+    "McrWhip.vbs",
+    "README.md"
+  ],
+  "scripts": {
+    "start": "electron .",
+    "dev": "electron .",
+    "pack": "npm pack"
+  },
+  "dependencies": {
+    "electron": "^33.0.0",
+    "koffi": "^2.9.0"
+  }
+}
